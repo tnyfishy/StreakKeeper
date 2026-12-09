@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
@@ -16,7 +17,10 @@ import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.core.app.NotificationCompat
@@ -31,12 +35,14 @@ import com.tnyfishy.sk.data.StreakRepository
 import com.tnyfishy.sk.data.StreakRunResult
 import com.tnyfishy.sk.engine.NetworkConnectivity
 import com.tnyfishy.sk.engine.TikTokWebViewHelper
-import java.text.SimpleDateFormat
+import com.tnyfishy.sk.ui.TikTokLoginActivity
+import org.json.JSONObject
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
-import java.util.Date
+import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 
 class StreakService : Service() {
 
@@ -54,7 +60,7 @@ class StreakService : Service() {
     private var targetFriendIds: Set<String>? = null
     private var isTargetedRetry = false
     private var cooldownSkippedCount = 0
-    private var alreadyLitSkippedCount = 0
+    private var preRunAlreadyLitSkippedCount = 0
     private val disabledLabels = mutableListOf<String>()
 
     private var baseScript: String = ""
@@ -62,11 +68,16 @@ class StreakService : Service() {
     private var normalMessageIndex = 0
 
     private var isCancelRequested = false
+    private var runCompleted = false
     private var automationStarted = false
     private var failureAttemptsForCurrentFriend = 0
+    private val attemptTokenGenerator = AtomicLong(0L)
+    @Volatile
+    private var activeAttemptToken: Long = 0L
+
     private var perFriendTimeoutRunnable: Runnable? = null
     private var globalTimeoutRunnable: Runnable? = null
-    private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+    private var pageLoadWatchdogRunnable: Runnable? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -81,6 +92,11 @@ class StreakService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == AppConstants.ACTION_STOP_SERVICE) {
             isCancelRequested = true
+            activeAttemptToken = attemptTokenGenerator.incrementAndGet()
+            if (!isRunningFlag || runCompleted) {
+                finishAndStop()
+                return START_NOT_STICKY
+            }
             appLog("SYSTEM", "-", "Người dùng yêu cầu dừng tác vụ")
             completeService(false, "Đã dừng bởi người dùng.")
             return START_NOT_STICKY
@@ -95,6 +111,7 @@ class StreakService : Service() {
             }
             isRunningFlag = true
         }
+        runCompleted = false
 
         val rawTargetIds = intent?.getStringExtra(AppConstants.EXTRA_TARGET_FRIEND_IDS)
         targetFriendIds = rawTargetIds?.split(',')
@@ -119,13 +136,16 @@ class StreakService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        activeAttemptToken = attemptTokenGenerator.incrementAndGet()
         cancelWatchdogs()
+        mainHandler.removeCallbacksAndMessages(null)
         synchronized(runLock) {
             isRunningFlag = false
         }
         repo.updateLiveStatus(isRunning = false, statusMessage = "")
-        releaseLocks()
         cleanupWebView()
+        repo.flushPendingWrites(500L)
+        releaseLocks()
         super.onDestroy()
     }
 
@@ -183,6 +203,8 @@ class StreakService : Service() {
         perFriendTimeoutRunnable = null
         globalTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
         globalTimeoutRunnable = null
+        pageLoadWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
+        pageLoadWatchdogRunnable = null
     }
 
     private fun armGlobalWatchdog() {
@@ -197,12 +219,14 @@ class StreakService : Service() {
         mainHandler.postDelayed(r, GLOBAL_TIMEOUT_MS)
     }
 
-    private fun armPerFriendWatchdog(expectedIndex: Int, friend: FriendConfig) {
+    private fun armPerFriendWatchdog(expectedToken: Long, expectedIndex: Int, friend: FriendConfig) {
         perFriendTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
         val r = Runnable {
-            if (!isRunningFlag || isCancelRequested || currentFriendIndex != expectedIndex) return@Runnable
+            if (!isRunningFlag || isCancelRequested || activeAttemptToken != expectedToken || currentFriendIndex != expectedIndex) {
+                return@Runnable
+            }
             appLog("TIMEOUT", friend.effectiveLabel, "Quá 25 giây không phản hồi, thử chuyển tiếp")
-            onMessageResult(friend.targetKey, false, "Timeout waiting for TikTok response")
+            onMessageResult(expectedToken, friend.targetKey, false, "Timeout waiting for TikTok response")
         }
         perFriendTimeoutRunnable = r
         mainHandler.postDelayed(r, PER_FRIEND_TIMEOUT_MS)
@@ -217,34 +241,40 @@ class StreakService : Service() {
             runResults = mutableListOf()
             disabledLabels.clear()
             cooldownSkippedCount = 0
-            alreadyLitSkippedCount = 0
+            preRunAlreadyLitSkippedCount = 0
             isTargetedRetry = targetFriendIds != null
             repo.clearLiveLogs()
             armGlobalWatchdog()
 
-            var allEnabled = repo.getEnabledFriends()
-            if (isTargetedRetry) {
+            var allEnabled = if (isTargetedRetry) {
                 val ids = targetFriendIds!!
-                allEnabled = allEnabled.filter { it.id in ids }
-                appLog("SYSTEM", "-", "Chạy thử lại mục tiêu cho ${ids.size} ID; khớp ${allEnabled.size} mục")
+                val matched = repo.getFriends().filter { it.id in ids }
+                appLog("SYSTEM", "-", "Chạy mục tiêu cho ${ids.size} ID; khớp ${matched.size} mục")
+                matched
+            } else {
+                repo.getEnabledFriends()
             }
 
             val zone = ZoneId.systemDefault()
             val today = LocalDate.now(zone)
+            val todayIso = today.toString()
             val skipLitToday = repo.getSkipIfStreakLitToday()
             friendsToProcess = mutableListOf()
 
             for (friend in allEnabled) {
-                val sentToday = friend.lastMessageSentMillis?.let {
-                    Instant.ofEpochMilli(it).atZone(zone).toLocalDate() == today
-                } == true
+                val sentToday = friend.isSentOn(today, zone)
 
                 if (!isTargetedRetry && sentToday) {
                     cooldownSkippedCount++
                     appLog("SKIP", friend.effectiveLabel, "Đã gửi hôm nay rồi")
-                } else if (!isTargetedRetry && skipLitToday && friend.streakLitToday && friend.streakDays > 0) {
-                    alreadyLitSkippedCount++
-                    appLog("SKIP-STREAK", friend.effectiveLabel, "Đã có chuỗi hôm nay (${friend.streakDays} ngày)")
+                } else if (!isTargetedRetry && friend.shouldSkipAsAlreadyLit(todayIso, skipLitToday)) {
+                    preRunAlreadyLitSkippedCount++
+                    val detail = if (friend.streakDays > 0) {
+                        "Đã có chuỗi hôm nay (${friend.streakDays} ngày)"
+                    } else {
+                        "Đã có chuỗi hôm nay"
+                    }
+                    appLog("SKIP-STREAK", friend.effectiveLabel, detail)
                 } else {
                     friendsToProcess.add(friend)
                 }
@@ -270,11 +300,11 @@ class StreakService : Service() {
             appLog(
                 "SYSTEM",
                 "-",
-                "Bắt đầu tốc độ cao: ${friendsToProcess.size} mục cần gửi, ${cooldownSkippedCount + alreadyLitSkippedCount} bỏ qua (đã có chuỗi hôm nay)"
+                "Bắt đầu tốc độ cao: ${friendsToProcess.size} mục cần gửi, ${cooldownSkippedCount + preRunAlreadyLitSkippedCount} bỏ qua (đã có chuỗi hôm nay)"
             )
 
             if (friendsToProcess.isEmpty()) {
-                val totalSkipped = cooldownSkippedCount + alreadyLitSkippedCount
+                val totalSkipped = cooldownSkippedCount + preRunAlreadyLitSkippedCount
                 val msg = when {
                     totalSkipped > 0 -> "Tất cả $totalSkipped mục hôm nay đều đã có chuỗi!"
                     isTargetedRetry -> "Không có mục tiêu lỗi nào đang bật"
@@ -290,7 +320,7 @@ class StreakService : Service() {
             }
 
             updateOngoingNotification("Đang tải hộp thư TikTok...", -1, 0)
-            baseScript = loadMinifiedAutomationScript()
+            baseScript = loadAutomationScript()
 
             val loginUa = repo.getLoginUserAgent()
             val density = resources.displayMetrics.density
@@ -302,30 +332,37 @@ class StreakService : Service() {
             wv.addJavascriptInterface(StreakJsInterface(), "StreakApp")
             wv.loadUrl(AppConstants.MESSAGES_URL)
 
-            mainHandler.postDelayed({
-                if (isCancelRequested || !isRunningFlag) return@postDelayed
-                if (!(webView?.url.orEmpty()).contains("tiktok.com/messages")) {
-                    webView?.loadUrl(AppConstants.MESSAGES_URL)
-                    mainHandler.postDelayed({
-                        if (isCancelRequested || !isRunningFlag) return@postDelayed
-                        if (!(webView?.url.orEmpty()).contains("tiktok.com/messages")) {
-                            completeService(false, "Không thể mở trang tiktok.com/messages")
-                        }
-                    }, 5000)
-                }
-            }, 5000)
+            armPageLoadWatchdog()
         } catch (ex: Exception) {
             completeService(false, "Lỗi khởi tạo WebView: ${ex.message}")
         }
     }
 
-    private fun loadMinifiedAutomationScript(): String {
+    private fun armPageLoadWatchdog() {
+        pageLoadWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
+        val step1 = Runnable {
+            if (isCancelRequested || !isRunningFlag || automationStarted) return@Runnable
+            if (!(webView?.url.orEmpty()).contains("tiktok.com/messages")) {
+                webView?.loadUrl(AppConstants.MESSAGES_URL)
+                val step2 = Runnable {
+                    if (isCancelRequested || !isRunningFlag || automationStarted) return@Runnable
+                    if (!(webView?.url.orEmpty()).contains("tiktok.com/messages")) {
+                        completeService(false, "Không thể mở trang tiktok.com/messages")
+                    }
+                }
+                pageLoadWatchdogRunnable = step2
+                mainHandler.postDelayed(step2, 6000)
+            }
+        }
+        pageLoadWatchdogRunnable = step1
+        mainHandler.postDelayed(step1, 6000)
+    }
+
+    private fun loadAutomationScript(): String {
+        cachedAutomationScript?.let { return it }
         val raw = assets.open("tiktok_automation.js").bufferedReader().use { it.readText() }
-        return raw.lineSequence()
-            .filterNot { it.trimStart().startsWith("//") }
-            .joinToString("\n")
-            .replace(Regex("\\s+"), " ")
-            .trim()
+        cachedAutomationScript = raw
+        return raw
     }
 
     private fun applyChatPriority(list: MutableList<FriendConfig>) {
@@ -348,16 +385,17 @@ class StreakService : Service() {
             url.contains("tiktok.com/messages") -> {
                 if (automationStarted) return
                 automationStarted = true
+                pageLoadWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
+                pageLoadWatchdogRunnable = null
                 updateOngoingNotification("Đang gửi tốc độ cao...", 0, friendsToProcess.size)
                 repo.updateLiveStatus(statusMessage = "Đã vào hộp thư TikTok...")
                 appLog("NAVIGATION", "-", "Trang tin nhắn sẵn sàng")
-                // Fast start: script itself polls DOM every 120ms
-                mainHandler.postDelayed({ processNextFriend() }, 450)
+                mainHandler.postDelayed({ processNextFriend() }, 350)
             }
             url.contains("/login") -> {
                 appLog("NAVIGATION", "-", "Phiên TikTok đã hết hạn, cần đăng nhập lại")
                 repo.setSessionValid(false)
-                completeService(false, "Cần đăng nhập lại TikTok trong ứng dụng.")
+                completeService(false, "Phiên TikTok đã hết hạn. Bấm thông báo để đăng nhập lại.", requiresAuthAction = true)
             }
         }
     }
@@ -420,6 +458,7 @@ class StreakService : Service() {
                 failureCount = friend.failureCount + 1,
                 consecutiveFailures = friend.consecutiveFailures + 1
             )
+            friendsToProcess[currentFriendIndex] = updated
             repo.updateFriend(updated)
             runResults.add(
                 FriendMessageResult(
@@ -432,13 +471,15 @@ class StreakService : Service() {
             )
             appLog("FAIL", "-", error)
             currentFriendIndex++
-            mainHandler.postDelayed({ processNextFriend() }, 300)
+            mainHandler.postDelayed({ processNextFriend() }, 250)
             return
         }
 
-        armPerFriendWatchdog(currentFriendIndex, friend)
+        val token = attemptTokenGenerator.incrementAndGet()
+        activeAttemptToken = token
+        armPerFriendWatchdog(token, currentFriendIndex, friend)
         val skipLit = repo.getSkipIfStreakLitToday() && !isTargetedRetry
-        val js = buildInjectedScript(target, message, friend.isGroup, skipLit)
+        val js = buildInjectedScript(target, message, friend.isGroup, skipLit, token)
         webView?.evaluateJavascript(js, null)
     }
 
@@ -446,83 +487,82 @@ class StreakService : Service() {
         target: String,
         message: String,
         isGroup: Boolean,
-        skipIfLitToday: Boolean
+        skipIfLitToday: Boolean,
+        runToken: Long
     ): String {
-        val escapedTarget = target
-            .replace("\\", "\\\\")
-            .replace("'", "\\'")
-            .replace("\"", "\\\"")
-        val escapedMessage = message
-            .replace("\\", "\\\\")
-            .replace("'", "\\'")
-            .replace("\"", "\\\"")
-            .replace("\r", "")
-            .replace("\n", "\\n")
-
-        return baseScript
-            .replace("[UserName]", escapedTarget)
-            .replace("[Message]", escapedMessage)
-            .replace("[IsGroup]", if (isGroup) "true" else "false")
-            .replace("[SkipIfLitToday]", if (skipIfLitToday) "true" else "false")
+        val cfgJson = JSONObject().apply {
+            put("userName", target)
+            put("message", message)
+            put("isGroup", isGroup)
+            put("skipIfLitToday", skipIfLitToday)
+            put("runToken", runToken)
+        }.toString()
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
+        return "window.__skRunCfg = $cfgJson;\n$baseScript"
     }
 
-    private fun onFriendMetaUpdate(username: String, avatarUrl: String, streakDays: Int, litToday: Boolean) {
-        val idx = friendsToProcess.indexOfFirst {
-            (it.isGroup && it.displayName.equals(username, ignoreCase = true)) ||
-                (!it.isGroup && it.username.equals(username, ignoreCase = true))
-        }
-        if (idx < 0) return
-        val cur = friendsToProcess[idx]
+    private fun onFriendMetaUpdate(token: Long, username: String, avatarUrl: String, streakDays: Int, litToday: Boolean) {
+        if (token != activeAttemptToken) return
+        val cur = friendsToProcess.getOrNull(currentFriendIndex) ?: return
+        val matches = (cur.isGroup && cur.displayName.equals(username, ignoreCase = true)) ||
+            (!cur.isGroup && cur.username.equals(username, ignoreCase = true))
+        if (!matches) return
+        val todayIso = repo.todayKey()
+        val nextLit = litToday || cur.isLitOn(todayIso)
         val next = cur.copy(
             avatarUrl = avatarUrl.ifBlank { cur.avatarUrl },
             streakDays = if (streakDays > 0) streakDays else cur.streakDays,
-            streakLitToday = litToday || cur.streakLitToday
+            streakLitToday = nextLit,
+            streakLitDate = if (nextLit) todayIso else ""
         )
         if (next != cur) {
-            friendsToProcess[idx] = next
+            friendsToProcess[currentFriendIndex] = next
             repo.updateFriend(next)
         }
     }
 
-    private fun onMessageResult(username: String, success: Boolean, errorOrNote: String) {
-        if (isCancelRequested) return
+    private fun onMessageResult(token: Long, username: String, success: Boolean, errorOrNote: String) {
+        if (isCancelRequested || token != activeAttemptToken) return
+        // Invalidate current attempt immediately so duplicate JS/timeout callbacks cannot double-advance
+        activeAttemptToken = attemptTokenGenerator.incrementAndGet()
         perFriendTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
         perFriendTimeoutRunnable = null
 
-        val friend = friendsToProcess.firstOrNull {
-            (it.isGroup && it.displayName.equals(username, ignoreCase = true)) ||
-                (!it.isGroup && it.username.equals(username, ignoreCase = true))
-        }
+        val friend = friendsToProcess.getOrNull(currentFriendIndex)
+        val targetMatches = friend != null && (
+            (friend.isGroup && friend.displayName.equals(username, ignoreCase = true)) ||
+                (!friend.isGroup && friend.username.equals(username, ignoreCase = true))
+            )
 
-        if (friend == null) {
-            appLog("WARN", username, "Callback JS không khớp mục, thử lại...")
+        if (friend == null || !targetMatches) {
+            appLog("WARN", username, "Callback JS không khớp mục hiện tại, thử lại...")
             failureAttemptsForCurrentFriend++
             if (failureAttemptsForCurrentFriend < MAX_SEND_ATTEMPTS_PER_FRIEND) {
-                mainHandler.postDelayed({ sendCurrentFriendMessage() }, 1000)
+                mainHandler.postDelayed({ sendCurrentFriendMessage() }, 900)
             } else {
-                val currentFriend = friendsToProcess.getOrNull(currentFriendIndex)
-                if (currentFriend != null) {
+                if (friend != null) {
                     val err = "Quá số lần thử do sai lệch mục tiêu callback"
-                    repo.updateFriend(
-                        currentFriend.copy(
-                            failureCount = currentFriend.failureCount + 1,
-                            consecutiveFailures = currentFriend.consecutiveFailures + 1
-                        )
+                    val updated = friend.copy(
+                        failureCount = friend.failureCount + 1,
+                        consecutiveFailures = friend.consecutiveFailures + 1
                     )
+                    friendsToProcess[currentFriendIndex] = updated
+                    repo.updateFriend(updated)
                     runResults.add(
                         FriendMessageResult(
-                            friendId = currentFriend.id,
-                            username = currentFriend.targetKey,
-                            isGroup = currentFriend.isGroup,
+                            friendId = friend.id,
+                            username = friend.targetKey,
+                            isGroup = friend.isGroup,
                             success = false,
                             errorMessage = err
                         )
                     )
-                    appLog("FAIL", currentFriend.effectiveLabel, err)
+                    appLog("FAIL", friend.effectiveLabel, err)
                 }
                 failureAttemptsForCurrentFriend = 0
                 currentFriendIndex++
-                mainHandler.postDelayed({ processNextFriend() }, 400)
+                mainHandler.postDelayed({ processNextFriend() }, 350)
             }
             return
         }
@@ -530,10 +570,15 @@ class StreakService : Service() {
         val label = if (friend.isGroup) "Nhóm: ${friend.displayName}" else "@${friend.username}"
 
         if (!success) {
+            if (errorOrNote.contains("Captcha", ignoreCase = true)) {
+                appLog("CAPTCHA", label, "TikTok yêu cầu xác minh Captcha — dừng để người dùng xác minh")
+                completeService(false, AppConstants.CAPTCHA_REQUIRED_ERROR, requiresAuthAction = true)
+                return
+            }
             failureAttemptsForCurrentFriend++
             if (failureAttemptsForCurrentFriend < MAX_SEND_ATTEMPTS_PER_FRIEND) {
                 appLog("RETRY", label, "Thử lần $failureAttemptsForCurrentFriend/$MAX_SEND_ATTEMPTS_PER_FRIEND: $errorOrNote")
-                mainHandler.postDelayed({ sendCurrentFriendMessage() }, 1000)
+                mainHandler.postDelayed({ sendCurrentFriendMessage() }, 900)
                 return
             }
 
@@ -572,23 +617,24 @@ class StreakService : Service() {
                 currentFriendIndex,
                 friendsToProcess.size
             )
-            mainHandler.postDelayed({ processNextFriend() }, 450)
+            mainHandler.postDelayed({ processNextFriend() }, 400)
             return
         }
 
         val skippedAlreadyLit = errorOrNote == AppConstants.ALREADY_STREAK_TODAY_TOKEN
         val now = System.currentTimeMillis()
+        val todayIso = repo.todayKey()
         val updatedFriend = friend.copy(
             successCount = if (skippedAlreadyLit) friend.successCount else friend.successCount + 1,
             consecutiveFailures = 0,
-            lastMessageSentMillis = now,
-            streakLitToday = true
+            lastMessageSentMillis = if (skippedAlreadyLit) friend.lastMessageSentMillis else now,
+            streakLitToday = true,
+            streakLitDate = todayIso
         )
         friendsToProcess[currentFriendIndex] = updatedFriend
         repo.updateFriend(updatedFriend)
 
         if (skippedAlreadyLit) {
-            alreadyLitSkippedCount++
             appLog("SKIP-STREAK", label, "Bỏ qua gửi — hôm nay đã có chuỗi trên TikTok")
         } else {
             appLog("SUCCESS", label, "Đã gửi tin nhắn thành công")
@@ -618,12 +664,13 @@ class StreakService : Service() {
         updateOngoingNotification(status, completed, total)
         repo.updateLiveStatus(currentIndex = completed, totalCount = total, statusMessage = status)
 
-        // Ultra-fast transition between friends (400ms instead of 3000ms!)
-        val nextDelay = if (currentFriendIndex < total) 400L else 250L
+        val nextDelay = if (currentFriendIndex < total) 350L else 220L
         mainHandler.postDelayed({ processNextFriend() }, nextDelay)
     }
 
     private fun completeSkippedNoNetwork() {
+        if (runCompleted) return
+        runCompleted = true
         try {
             val duration = (System.currentTimeMillis() - runStartMillis).coerceAtLeast(0L)
             repo.addRunResult(
@@ -654,11 +701,17 @@ class StreakService : Service() {
         }
     }
 
-    private fun completeService(success: Boolean, message: String) {
+    private fun completeService(
+        success: Boolean,
+        message: String,
+        requiresAuthAction: Boolean = false
+    ) {
+        if (runCompleted) return
+        runCompleted = true
         cancelWatchdogs()
         try {
             val now = System.currentTimeMillis()
-            val duration = (now - runStartMillis).coerceAtLeast(0L)
+            val duration = if (runStartMillis > 0L) (now - runStartMillis).coerceAtLeast(0L) else 0L
             repo.addRunResult(
                 StreakRunResult(
                     runTimeMillis = if (runStartMillis > 0L) runStartMillis else now,
@@ -669,10 +722,14 @@ class StreakService : Service() {
                     friendResults = runResults.toList()
                 )
             )
-            repo.setLastRunMillis(now)
+            // Never advance lastRunMillis on cancelled or completely failed runs — otherwise interval
+            // scheduling would postpone today's streak slot by 23 hours!
+            if (!isCancelRequested && (success || runResults.any { it.success })) {
+                repo.setLastRunMillis(now)
+            }
 
             val sentDirectly = runResults.count { it.success && !it.skippedAlreadyLit }
-            val skippedStreak = runResults.count { it.skippedAlreadyLit } + alreadyLitSkippedCount
+            val skippedStreak = runResults.count { it.skippedAlreadyLit } + preRunAlreadyLitSkippedCount
             val failedResults = runResults.filter { !it.success }
             val parts = mutableListOf<String>()
             if (sentDirectly > 0) parts.add("$sentDirectly đã gửi")
@@ -689,27 +746,35 @@ class StreakService : Service() {
             if (disabledLabels.isNotEmpty()) parts.add("${disabledLabels.size} tự tắt")
             if (cooldownSkippedCount > 0) parts.add("$cooldownSkippedCount đã gửi trước đó")
 
-            val finalText = if (parts.isNotEmpty()) {
-                "Hoàn tất: ${parts.joinToString(" • ")}"
-            } else {
-                message
+            val finalText = when {
+                requiresAuthAction -> message
+                parts.isNotEmpty() -> "Hoàn tất: ${parts.joinToString(" • ")}"
+                else -> message
             }
-            notifyFinalStatus("Streak Keeper", finalText)
+            val finalTitle = if (requiresAuthAction) "Streak Keeper — Cần xác minh TikTok" else "Streak Keeper"
+            notifyFinalStatus(finalTitle, finalText, includeLoginAction = requiresAuthAction)
 
             if (repo.isScheduled()) {
                 val allOk = success && (runResults.isEmpty() || runResults.all { it.success })
-                if (allOk) {
-                    repo.resetTodayRetryCount()
-                    repo.setLastRunFailed(false, null)
-                    StreakScheduler.scheduleNextRun(this)
-                } else if (!isCancelRequested) {
-                    val attempt = StreakScheduler.tryScheduleRetryOrGiveUp(
-                        this, AppConstants.FAILURE_REASON_SEND_ERROR
-                    )
-                    if (attempt > 0) {
-                        appLog("SYSTEM", "-", "Đặt lịch thử lại sau 1 giờ ($attempt/${AppConstants.MAX_RETRIES_PER_DAY})")
-                    } else {
-                        appLog("SYSTEM", "-", "Hết lượt thử trong ngày, quay lại lịch chính")
+                when {
+                    allOk -> {
+                        repo.resetTodayRetryCount()
+                        repo.setLastRunFailed(false, null)
+                        StreakScheduler.scheduleNextRun(this)
+                    }
+                    isCancelRequested -> {
+                        // Re-arm the main schedule that runNow() cancelled before starting!
+                        StreakScheduler.scheduleNextRun(this)
+                    }
+                    else -> {
+                        val attempt = StreakScheduler.tryScheduleRetryOrGiveUp(
+                            this, AppConstants.FAILURE_REASON_SEND_ERROR
+                        )
+                        if (attempt > 0) {
+                            appLog("SYSTEM", "-", "Đặt lịch thử lại sau 1 giờ ($attempt/${AppConstants.MAX_RETRIES_PER_DAY})")
+                        } else {
+                            appLog("SYSTEM", "-", "Hết lượt thử trong ngày, quay lại lịch chính")
+                        }
                     }
                 }
             }
@@ -721,27 +786,40 @@ class StreakService : Service() {
     }
 
     private fun finishAndStop() {
+        activeAttemptToken = attemptTokenGenerator.incrementAndGet()
         cancelWatchdogs()
+        mainHandler.removeCallbacksAndMessages(null)
         synchronized(runLock) {
             isRunningFlag = false
         }
         repo.updateLiveStatus(isRunning = false, statusMessage = "")
         cleanupWebView()
+        repo.flushPendingWrites()
         releaseLocks()
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
     private fun cleanupWebView() {
-        mainHandler.post {
-            TikTokWebViewHelper.tearDown(webView)
+        val tearDown = {
+            webView?.let { wv ->
+                runCatching { wv.evaluateJavascript("window.__skAutoRunToken = -1;", null) }
+                TikTokWebViewHelper.tearDown(wv)
+            }
             webView = null
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            tearDown()
+        } else {
+            mainHandler.post { tearDown() }
         }
     }
 
+    private fun currentTimeStamp(): String =
+        Instant.now().atZone(ZoneId.systemDefault()).format(TIME_FORMATTER)
+
     private fun appLog(phase: String, target: String, message: String) {
-        val ts = timeFormat.format(Date())
-        val line = "[$ts] [$phase] [$target] $message"
+        val line = "[${currentTimeStamp()}] [$phase] [$target] $message"
         repo.appendLiveLog(line)
         Log.d(TAG, line)
     }
@@ -786,7 +864,7 @@ class StreakService : Service() {
         nm?.notify(NOTIFICATION_ID, buildOngoingNotification(message, progress, max))
     }
 
-    private fun notifyFinalStatus(title: String, body: String) {
+    private fun notifyFinalStatus(title: String, body: String, includeLoginAction: Boolean = false) {
         val openIntent = PendingIntent.getActivity(
             this,
             1,
@@ -795,25 +873,84 @@ class StreakService : Service() {
             },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val notification = NotificationCompat.Builder(this, CHANNEL_STATUS_ID)
+        val loginPendingIntent = if (includeLoginAction) {
+            PendingIntent.getActivity(
+                this,
+                3,
+                Intent(this, TikTokLoginActivity::class.java).apply {
+                    putExtra(AppConstants.EXTRA_AUTO_RESUME_AFTER_LOGIN, true)
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                },
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+        } else null
+
+        val builder = NotificationCompat.Builder(this, CHANNEL_STATUS_ID)
             .setContentTitle(title)
             .setContentText(body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentIntent(openIntent)
+            .setContentIntent(loginPendingIntent ?: openIntent)
             .setAutoCancel(true)
-            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
-            .build()
+            .setPriority(if (includeLoginAction) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_DEFAULT)
+        if (loginPendingIntent != null) {
+            builder.addAction(0, "Mở đăng nhập / Giải Captcha", loginPendingIntent)
+        }
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-        nm?.notify(NOTIFICATION_ID + 1, notification)
+        nm?.notify(NOTIFICATION_ID + 1, builder.build())
     }
 
     private inner class StreakWebViewClient : WebViewClient() {
+        override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+            super.onPageStarted(view, url, favicon)
+            if (!isCancelRequested) {
+                view?.evaluateJavascript(TikTokWebViewHelper.EARLY_NET_HOOK_JS, null)
+            }
+        }
+
+        override fun onPageCommitVisible(view: WebView?, url: String?) {
+            super.onPageCommitVisible(view, url)
+            if (!isCancelRequested) {
+                view?.evaluateJavascript(TikTokWebViewHelper.EARLY_NET_HOOK_JS, null)
+            }
+        }
+
         override fun onPageFinished(view: WebView?, url: String?) {
             super.onPageFinished(view, url)
             if (!url.isNullOrBlank()) {
                 onPageLoaded(url)
             }
+        }
+
+        override fun onReceivedError(
+            view: WebView?,
+            request: WebResourceRequest?,
+            error: WebResourceError?
+        ) {
+            super.onReceivedError(view, request, error)
+            if (request?.isForMainFrame == true && !automationStarted && !isCancelRequested) {
+                val desc = error?.description?.toString() ?: "Lỗi mạng khi mở TikTok"
+                appLog("ERROR", "-", "Main frame load error: $desc")
+            }
+        }
+
+        override fun onRenderProcessGone(
+            view: WebView?,
+            detail: RenderProcessGoneDetail?
+        ): Boolean {
+            Log.e(TAG, "Automation WebView renderer gone (didCrash=${detail?.didCrash()})")
+            if (isRunningFlag && !isCancelRequested) {
+                completeService(false, "Tiến trình WebView bị hệ thống khởi động lại.")
+            }
+            return true
+        }
+
+        override fun shouldInterceptRequest(
+            view: WebView?,
+            request: WebResourceRequest?
+        ): WebResourceResponse? {
+            return TikTokWebViewHelper.shouldInterceptHeadlessRequest(request)
+                ?: super.shouldInterceptRequest(view, request)
         }
 
         override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
@@ -827,19 +964,19 @@ class StreakService : Service() {
 
     inner class StreakJsInterface {
         @JavascriptInterface
-        fun onMessageSent(username: String, success: Boolean, error: String) {
-            mainHandler.post { onMessageResult(username, success, error) }
+        fun onMessageSent(runToken: Long, username: String, success: Boolean, error: String) {
+            mainHandler.post { onMessageResult(runToken, username, success, error) }
         }
 
         @JavascriptInterface
-        fun onFriendMeta(username: String, avatarUrl: String, streakDays: Int, litToday: Boolean) {
-            mainHandler.post { onFriendMetaUpdate(username, avatarUrl, streakDays, litToday) }
+        fun onFriendMeta(runToken: Long, username: String, avatarUrl: String, streakDays: Int, litToday: Boolean) {
+            mainHandler.post { onFriendMetaUpdate(runToken, username, avatarUrl, streakDays, litToday) }
         }
 
         @JavascriptInterface
         fun log(message: String) {
-            val ts = timeFormat.format(Date())
-            repo.appendLiveLog("[$ts] $message")
+            val line = "[${currentTimeStamp()}] $message"
+            repo.appendLiveLog(line)
             Log.d("StreakJS", message)
         }
     }
@@ -850,6 +987,12 @@ class StreakService : Service() {
         private const val MAX_SEND_ATTEMPTS_PER_FRIEND = 3
         private const val PER_FRIEND_TIMEOUT_MS = 25_000L
         private const val GLOBAL_TIMEOUT_MS = 5L * 60L * 1000L
+
+        private val TIME_FORMATTER: DateTimeFormatter =
+            DateTimeFormatter.ofPattern("HH:mm:ss", Locale.getDefault())
+
+        @Volatile
+        private var cachedAutomationScript: String? = null
 
         const val CHANNEL_SERVICE_ID = "streak_service_channel"
         const val CHANNEL_STATUS_ID = "streak_status_channel"

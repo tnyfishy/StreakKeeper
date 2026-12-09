@@ -11,10 +11,18 @@ object FormatUtils {
     private val dateTimeFmt = DateTimeFormatter.ofPattern("dd/MM, HH:mm", Locale.getDefault())
     private val dayMonthFmt = DateTimeFormatter.ofPattern("EEE dd/MM", Locale.forLanguageTag("vi-VN"))
 
+    fun todayIsoDate(zone: ZoneId = ZoneId.systemDefault()): String =
+        LocalDate.now(zone).toString()
+
     fun isToday(millis: Long?): Boolean {
         if (millis == null) return false
         val zone = ZoneId.systemDefault()
         return Instant.ofEpochMilli(millis).atZone(zone).toLocalDate() == LocalDate.now(zone)
+    }
+
+    fun isToday(millis: Long?, today: LocalDate, zone: ZoneId = ZoneId.systemDefault()): Boolean {
+        if (millis == null) return false
+        return Instant.ofEpochMilli(millis).atZone(zone).toLocalDate() == today
     }
 
     fun formatDateTime(millis: Long?): String {

@@ -11,13 +11,22 @@ import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
 import androidx.core.content.ContextCompat
+import androidx.work.BackoffPolicy
+import androidx.work.Constraints
+import androidx.work.ExistingWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkManager
 import com.tnyfishy.sk.AppConstants
 import com.tnyfishy.sk.data.StreakRepository
 import com.tnyfishy.sk.receiver.AlarmReceiver
+import java.util.concurrent.TimeUnit
 
 object StreakScheduler {
     private const val TAG = "StreakScheduler"
     private const val ALARM_REQUEST_CODE = 1001
+    private const val FALLBACK_WORK_NAME = "streak_fallback_work"
+    private const val FALLBACK_GRACE_MS = 90_000L
 
     fun scheduleNextRun(context: Context) {
         val repo = StreakRepository.getInstance(context)
@@ -78,23 +87,65 @@ object StreakScheduler {
                 alarmManager.set(AlarmManager.RTC_WAKEUP, triggerAtMillis, pendingIntent)
             }
         }
+
+        // Arm WorkManager safety-net (+90s grace) so missed/offline/OEM-killed alarms recover automatically
+        val fallbackDelayMs = (triggerAtMillis - System.currentTimeMillis() + FALLBACK_GRACE_MS).coerceAtLeast(60_000L)
+        enqueueFallbackWorker(context, fallbackDelayMs)
+    }
+
+    fun enqueueFallbackWorker(context: Context, delayMillis: Long = 15_000L) {
+        runCatching {
+            val constraints = Constraints.Builder()
+                .setRequiredNetworkType(NetworkType.CONNECTED)
+                .build()
+            val req = OneTimeWorkRequestBuilder<StreakFallbackWorker>()
+                .setConstraints(constraints)
+                .setInitialDelay(delayMillis.coerceAtLeast(5_000L), TimeUnit.MILLISECONDS)
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.MINUTES)
+                .build()
+            WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
+                FALLBACK_WORK_NAME,
+                ExistingWorkPolicy.REPLACE,
+                req
+            )
+        }.onFailure { err ->
+            Log.w(TAG, "WorkManager fallback enqueue failed: ${err.message}")
+        }
+    }
+
+    fun cancelFallbackWorker(context: Context) {
+        runCatching {
+            WorkManager.getInstance(context.applicationContext).cancelUniqueWork(FALLBACK_WORK_NAME)
+        }
     }
 
     fun cancelSchedule(context: Context) {
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
         alarmManager?.cancel(buildAlarmPendingIntent(context))
+        cancelFallbackWorker(context)
         StreakRepository.getInstance(context).setScheduled(false)
     }
 
     fun runNow(context: Context): Boolean {
         if (StreakService.isRunning) return false
+        val intent = Intent(context, StreakService::class.java)
+        val started = runCatching {
+            ContextCompat.startForegroundService(context, intent)
+            true
+        }.onFailure { err ->
+            Log.w(TAG, "runNow blocked by FGS restriction: ${err.message}")
+            if (StreakRepository.getInstance(context).isScheduled()) {
+                enqueueFallbackWorker(context, delayMillis = 60_000L)
+            }
+        }.getOrDefault(false)
+        if (!started) return false
+
         val repo = StreakRepository.getInstance(context)
         if (repo.isScheduled()) {
             val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
             alarmManager?.cancel(buildAlarmPendingIntent(context))
+            cancelFallbackWorker(context)
         }
-        val intent = Intent(context, StreakService::class.java)
-        ContextCompat.startForegroundService(context, intent)
         return true
     }
 
@@ -106,16 +157,24 @@ object StreakScheduler {
         val intent = Intent(context, StreakService::class.java).apply {
             putExtra(AppConstants.EXTRA_TARGET_FRIEND_IDS, cleanIds.joinToString(","))
         }
-        ContextCompat.startForegroundService(context, intent)
-        return true
+        return runCatching {
+            ContextCompat.startForegroundService(context, intent)
+            true
+        }.onFailure { err ->
+            Log.w(TAG, "runFailedTargets blocked by FGS restriction: ${err.message}")
+        }.getOrDefault(false)
     }
 
     fun stopService(context: Context) {
+        if (!StreakService.isRunning) return
         val intent = Intent(context, StreakService::class.java).apply {
             action = AppConstants.ACTION_STOP_SERVICE
         }
-        if (StreakService.isRunning) {
-            ContextCompat.startForegroundService(context, intent)
+        runCatching {
+            // Use startService (never startForegroundService) so stopping an exiting service cannot trigger FGS timeout
+            context.startService(intent)
+        }.onFailure { err ->
+            Log.w(TAG, "stopService failed: ${err.message}")
         }
     }
 

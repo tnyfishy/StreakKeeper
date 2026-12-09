@@ -23,12 +23,17 @@ import android.widget.LinearLayout
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -44,6 +49,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -61,7 +67,9 @@ import com.tnyfishy.sk.engine.TikTokAccountFetcher
 import com.tnyfishy.sk.engine.TikTokWebViewHelper
 import com.tnyfishy.sk.service.StreakScheduler
 import com.tnyfishy.sk.ui.theme.StreakSaverTheme
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Dedicated native Activity hosting WebView directly inside a LinearLayout (outside Compose AndroidView).
@@ -73,6 +81,8 @@ class TikTokLoginActivity : ComponentActivity() {
     private lateinit var repo: StreakRepository
     private var webView: WebView? = null
     private var completed = false
+    private var startedAlreadyLoggedIn = false
+    private var autoResumeAfterLogin = false
 
     private var loadProgressState by mutableIntStateOf(0)
     private var isLoadingState by mutableStateOf(true)
@@ -83,6 +93,9 @@ class TikTokLoginActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isNavigationBarContrastEnforced = false
+        }
         repo = StreakRepository.getInstance(this)
 
         val root = LinearLayout(this).apply {
@@ -103,7 +116,6 @@ class TikTokLoginActivity : ComponentActivity() {
                 StreakSaverTheme(dynamicColor = repo.getUseDynamicColor()) {
                     Column(modifier = Modifier.fillMaxWidth()) {
                         TopAppBar(
-                            modifier = Modifier.statusBarsPadding(),
                             title = {
                                 Column {
                                     Text(
@@ -140,7 +152,7 @@ class TikTokLoginActivity : ComponentActivity() {
                                     Icon(Icons.Rounded.Refresh, contentDescription = "Tải lại")
                                 }
                                 FilledTonalButton(
-                                    onClick = { tryCompleteLogin() },
+                                    onClick = { tryCompleteLogin(userExplicitFinish = true) },
                                     shapes = ButtonDefaults.shapes(),
                                     modifier = Modifier.padding(end = 8.dp)
                                 ) {
@@ -157,14 +169,10 @@ class TikTokLoginActivity : ComponentActivity() {
                                 containerColor = MaterialTheme.colorScheme.surfaceContainer
                             )
                         )
-                        if (isLoadingState && loadProgressState in 1..99) {
-                            LinearWavyProgressIndicator(
-                                progress = { loadProgressState / 100f },
-                                color = MaterialTheme.colorScheme.primary,
-                                trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                        }
+                        LoginProgressBar(
+                            isLoadingProvider = { isLoadingState },
+                            progressProvider = { loadProgressState }
+                        )
                     }
                 }
             }
@@ -179,12 +187,12 @@ class TikTokLoginActivity : ComponentActivity() {
             setBackgroundColor(Color.WHITE)
         }
 
-        // Apply bottom navigation bar + IME insets directly on the native WebView container
+        // Apply bottom navigation bar, IME, and horizontal system bar / cutout insets cleanly
         ViewCompat.setOnApplyWindowInsetsListener(webContainer) { view, insets ->
-            val sysBars = insets.getInsets(WindowInsetsCompat.Type.navigationBars())
+            val sysBars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
             val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
             val bottom = maxOf(sysBars.bottom, ime.bottom)
-            view.setPadding(0, 0, 0, bottom)
+            view.setPadding(sysBars.left, 0, sysBars.right, bottom)
             insets
         }
 
@@ -214,7 +222,21 @@ class TikTokLoginActivity : ComponentActivity() {
         })
 
         repo.setLoginUserAgent(AppConstants.DESKTOP_CHROME_UA)
-        if (!tryCompleteLogin()) {
+        startedAlreadyLoggedIn = TikTokWebViewHelper.hasValidSessionCookie()
+        autoResumeAfterLogin = intent.getBooleanExtra(AppConstants.EXTRA_AUTO_RESUME_AFTER_LOGIN, false)
+        if (startedAlreadyLoggedIn) {
+            // User explicitly tapped "Mở WebView" / "TikTok đã kết nối" or notification Captcha button:
+            // keep WebView open on /messages instead of immediately auto-closing!
+            subtitleState = if (autoResumeAfterLogin) {
+                "Giải Captcha xong bấm Xong để gửi tiếp"
+            } else {
+                "Đã kết nối • Xác minh xong bấm Xong"
+            }
+            wv.loadUrl(AppConstants.MESSAGES_URL)
+        } else {
+            if (autoResumeAfterLogin) {
+                subtitleState = "Đăng nhập lại để tự động gửi tiếp streak"
+            }
             wv.loadUrl(AppConstants.LOGIN_URL)
         }
     }
@@ -234,6 +256,8 @@ class TikTokLoginActivity : ComponentActivity() {
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
+                allowFileAccess = false
+                allowContentAccess = false
                 cacheMode = WebSettings.LOAD_DEFAULT
                 userAgentString = AppConstants.DESKTOP_CHROME_UA
                 useWideViewPort = false
@@ -305,7 +329,9 @@ class TikTokLoginActivity : ComponentActivity() {
                     super.onPageFinished(view, url)
                     isLoadingState = false
                     Log.d(TAG, "onPageFinished: $url")
-                    tryCompleteLogin()
+                    if (!startedAlreadyLoggedIn) {
+                        tryCompleteLogin(userExplicitFinish = false)
+                    }
                 }
 
                 override fun onRenderProcessGone(
@@ -320,9 +346,14 @@ class TikTokLoginActivity : ComponentActivity() {
         }
     }
 
-    private fun tryCompleteLogin(): Boolean {
+    private fun tryCompleteLogin(userExplicitFinish: Boolean = false): Boolean {
         if (completed) return true
-        if (!TikTokWebViewHelper.hasValidSessionCookie()) return false
+        if (!TikTokWebViewHelper.hasValidSessionCookie()) {
+            if (userExplicitFinish) {
+                subtitleState = "Chưa phát hiện phiên đăng nhập — hãy đăng nhập TikTok trước"
+            }
+            return false
+        }
 
         completed = true
         TikTokWebViewHelper.flushCookies()
@@ -340,12 +371,22 @@ class TikTokLoginActivity : ComponentActivity() {
         val extractJs = """
             (function(){
               try {
+                var pickAv = function(av){
+                  if (!av) return '';
+                  if (typeof av === 'string') return av.indexOf('http')===0 ? av : '';
+                  if (Array.isArray(av) && typeof av[0]==='string' && av[0].indexOf('http')===0) return av[0];
+                  if (typeof av === 'object') {
+                    var l = av.url_list || av.urlList || av.urls;
+                    if (Array.isArray(l) && typeof l[0]==='string' && l[0].indexOf('http')===0) return l[0];
+                  }
+                  return '';
+                };
                 var el = document.getElementById('__UNIVERSAL_DATA_FOR_REHYDRATION__');
                 if (el && el.textContent) {
                   var d = JSON.parse(el.textContent);
                   var u = d && d['__DEFAULT_SCOPE__'] && d['__DEFAULT_SCOPE__']['webapp.app-context'] && d['__DEFAULT_SCOPE__']['webapp.app-context'].user;
                   if (u) {
-                    var av = (Array.isArray(u.avatarUri) && u.avatarUri.length > 0) ? u.avatarUri[0] : (u.avatarThumb || '');
+                    var av = pickAv(u.avatarUri) || pickAv(u.avatarThumb) || pickAv(u.avatarMedium) || pickAv(u.avatarLarger);
                     return JSON.stringify({ nick: u.nickName || u.nickname || '', avatar: av || '' });
                   }
                 }
@@ -355,23 +396,24 @@ class TikTokLoginActivity : ComponentActivity() {
         """.trimIndent()
 
         val wv = webView
-        if (wv != null) {
-            wv.evaluateJavascript(extractJs) { rawResult ->
-                lifecycleScope.launch {
-                    val gotInline = parseAndSaveInlineProfile(rawResult)
-                    if (!gotInline) {
-                        runCatching { TikTokAccountFetcher.fetchAndStoreDisplayName(this@TikTokLoginActivity) }
-                    }
-                    setResult(RESULT_OK, Intent().putExtra(EXTRA_AUTO_SCHEDULE_ENABLED, autoEnabled))
-                    finish()
+        lifecycleScope.launch {
+            val inlineRaw = if (wv != null) {
+                val deferred = CompletableDeferred<String?>()
+                wv.evaluateJavascript(extractJs) { deferred.complete(it) }
+                withTimeoutOrNull(2500L) { deferred.await() }
+            } else null
+
+            val gotBothInline = parseAndSaveInlineProfile(inlineRaw)
+            if (!gotBothInline) {
+                withTimeoutOrNull(4500L) {
+                    runCatching { TikTokAccountFetcher.fetchAndStoreDisplayName(this@TikTokLoginActivity) }
                 }
             }
-        } else {
-            lifecycleScope.launch {
-                runCatching { TikTokAccountFetcher.fetchAndStoreDisplayName(this@TikTokLoginActivity) }
-                setResult(RESULT_OK, Intent().putExtra(EXTRA_AUTO_SCHEDULE_ENABLED, autoEnabled))
-                finish()
+            if (autoResumeAfterLogin) {
+                StreakScheduler.runNow(applicationContext)
             }
+            setResult(RESULT_OK, Intent().putExtra(EXTRA_AUTO_SCHEDULE_ENABLED, autoEnabled))
+            finish()
         }
         return true
     }
@@ -387,7 +429,7 @@ class TikTokLoginActivity : ComponentActivity() {
             val avatar = obj.optString("avatar").takeIf { it.startsWith("http", ignoreCase = true) }
             if (nick != null || avatar != null) {
                 repo.setTikTokAccountProfile(nick, avatar)
-                nick != null
+                nick != null && avatar != null
             } else false
         }.getOrDefault(false)
     }
@@ -401,5 +443,32 @@ class TikTokLoginActivity : ComponentActivity() {
     companion object {
         private const val TAG = "TikTokLogin"
         const val EXTRA_AUTO_SCHEDULE_ENABLED = "auto_schedule_enabled"
+    }
+}
+
+@Composable
+private fun LoginProgressBar(
+    isLoadingProvider: () -> Boolean,
+    progressProvider: () -> Int
+) {
+    val motion = MaterialTheme.motionScheme
+    val isLoading = isLoadingProvider()
+    val progress = progressProvider()
+    val smoothProgressState = animateFloatAsState(
+        targetValue = (progress / 100f).coerceIn(0f, 1f),
+        animationSpec = motion.defaultSpatialSpec(),
+        label = "login_progress"
+    )
+    AnimatedVisibility(
+        visible = isLoading && progress in 1..99,
+        enter = expandVertically(motion.fastSpatialSpec()) + fadeIn(motion.fastEffectsSpec()),
+        exit = shrinkVertically(motion.fastSpatialSpec()) + fadeOut(motion.fastEffectsSpec())
+    ) {
+        LinearWavyProgressIndicator(
+            progress = { smoothProgressState.value.coerceIn(0f, 1f) },
+            color = MaterialTheme.colorScheme.primary,
+            trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+            modifier = Modifier.fillMaxWidth()
+        )
     }
 }

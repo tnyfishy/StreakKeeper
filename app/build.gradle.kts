@@ -21,8 +21,8 @@ android {
         applicationId = "com.tnyfishy.sk"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
 
         ndk {
             abiFilters += "arm64-v8a"
@@ -104,13 +104,17 @@ dependencies {
     implementation("androidx.navigationevent:navigationevent:1.0.0")
     implementation("androidx.navigationevent:navigationevent-compose:1.0.0")
 
-    // AndroidX Core, Activity, Lifecycle, SplashScreen
+    // AndroidX Core, Activity, Lifecycle, SplashScreen, WorkManager fallback
     implementation("androidx.core:core-ktx:1.16.0")
     implementation("androidx.core:core-splashscreen:1.2.0")
     implementation("androidx.activity:activity-compose:1.13.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.10.0")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.10.0")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.10.0")
+    implementation("androidx.work:work-runtime-ktx:2.10.1")
 
     debugImplementation("androidx.compose.ui:ui-tooling:1.12.0")
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }

@@ -17,8 +17,11 @@ import com.tnyfishy.sk.ui.screens.HistoryScreen
 import com.tnyfishy.sk.ui.screens.SettingsScreen
 import com.tnyfishy.sk.ui.theme.StreakSaverTheme
 
+import java.time.LocalDate
+
 private fun previewSnapshot(): AppSettingsSnapshot {
     val now = System.currentTimeMillis()
+    val todayIso = LocalDate.now().toString()
     val friends = listOf(
         FriendConfig(
             id = "f1",
@@ -26,6 +29,7 @@ private fun previewSnapshot(): AppSettingsSnapshot {
             displayName = "Minh Anh",
             streakDays = 142,
             streakLitToday = true,
+            streakLitDate = todayIso,
             isEnabled = true,
             lastMessageSentMillis = now - 3_600_000L
         ),
@@ -43,6 +47,7 @@ private fun previewSnapshot(): AppSettingsSnapshot {
             displayName = "Hội cú đêm",
             streakDays = 64,
             streakLitToday = true,
+            streakLitDate = todayIso,
             isEnabled = true,
             isGroup = true,
             lastMessageSentMillis = now - 1_800_000L
@@ -66,6 +71,7 @@ private fun previewSnapshot(): AppSettingsSnapshot {
         isScheduled = true,
         isSessionValid = true,
         displayName = "người ngoài hành lang",
+        tikTokNickname = "người ngoài hành lang",
         lastRunMillis = now - 3_600_000L,
         sessionLastCheckMillis = now - 120_000L
     )
@@ -82,7 +88,7 @@ private fun DashboardScreenPreview() {
             DashboardScreen(
                 snapshot = sample,
                 liveRun = LiveRunStatus(),
-                nextRunMillis = System.currentTimeMillis() + 7_200_000L,
+                computeNextRunMillis = { System.currentTimeMillis() + 7_200_000L },
                 retryableFailedIds = emptyList(),
                 missingNotificationPermission = false,
                 missingExactAlarmPermission = false,
@@ -120,7 +126,8 @@ private fun FriendsScreenPreview() {
             onAddGroup = { Result.failure(IllegalStateException()) },
             onUpdateFriend = {},
             onDeleteFriend = {},
-            onSetAllEnabled = { _, _ -> },
+            onSendSingleFriend = {},
+            onSetEnabledByIds = { _, _ -> },
             onClearAllByType = {},
             onImportJson = {},
             onExportJson = {}

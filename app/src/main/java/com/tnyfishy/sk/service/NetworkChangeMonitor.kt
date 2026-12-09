@@ -35,7 +35,9 @@ object NetworkChangeMonitor {
                     ) {
                         if (!networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return
                         val ok = networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-                            networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                            networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
+                            networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
+                            networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
                         if (ok) tryRecover(appContext)
                     }
                 })

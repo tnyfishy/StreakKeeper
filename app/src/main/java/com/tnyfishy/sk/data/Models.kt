@@ -1,5 +1,8 @@
 package com.tnyfishy.sk.data
 
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
 import java.util.UUID
 
 enum class ChatPriority(val storageKey: String) {
@@ -20,6 +23,7 @@ data class FriendConfig(
     val avatarUrl: String = "",
     val streakDays: Int = 0,
     val streakLitToday: Boolean = false,
+    val streakLitDate: String = "",
     val isEnabled: Boolean = true,
     val lastMessageSentMillis: Long? = null,
     val successCount: Int = 0,
@@ -36,6 +40,30 @@ data class FriendConfig(
 
     val targetKey: String
         get() = if (isGroup) displayName else username
+
+    val stableKey: String
+        get() = if (isGroup) "g:${displayName.trim().lowercase()}"
+        else "u:${username.trim().removePrefix("@").trim().lowercase()}"
+
+    /**
+     * Strict date-aware check so a streak marked lit yesterday (or lacking a valid date)
+     * NEVER falsely counts as lit today after midnight rollover.
+     */
+    fun isLitOn(todayIso: String = LocalDate.now().toString()): Boolean =
+        streakLitToday && streakLitDate.isNotEmpty() && streakLitDate == todayIso
+
+    fun isSentOn(today: LocalDate, zone: ZoneId = ZoneId.systemDefault()): Boolean {
+        val ts = lastMessageSentMillis ?: return false
+        return Instant.ofEpochMilli(ts).atZone(zone).toLocalDate() == today
+    }
+
+    /**
+     * Whether this friend should be skipped pre-run because TikTok already reported a lit streak
+     * today. Intentionally does NOT require streakDays > 0 because TikTok Web Desktop often marks
+     * ALREADY_STREAK_TODAY without exposing a numeric day count.
+     */
+    fun shouldSkipAsAlreadyLit(todayIso: String, skipIfStreakLitToday: Boolean): Boolean =
+        skipIfStreakLitToday && isLitOn(todayIso)
 }
 
 data class FriendMessageResult(
@@ -93,6 +121,8 @@ data class AppSettingsSnapshot(
     val isSessionValid: Boolean = false,
     val sessionLastCheckMillis: Long? = null,
     val displayName: String = "bạn",
+    val customDisplayName: String = "",
+    val tikTokNickname: String = "",
     val userAvatarUrl: String = "",
     val todayRetryCount: Int = 0,
     val lastRunFailed: Boolean = false,

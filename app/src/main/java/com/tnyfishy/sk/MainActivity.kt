@@ -17,12 +17,21 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.MenuOpen
 import androidx.compose.material.icons.outlined.Dashboard
@@ -36,6 +45,8 @@ import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -52,10 +63,12 @@ import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.WideNavigationRail
+import androidx.compose.material3.WideNavigationRailDefaults
 import androidx.compose.material3.WideNavigationRailItem
 import androidx.compose.material3.WideNavigationRailValue
 import androidx.compose.material3.rememberWideNavigationRailState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -64,12 +77,17 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -95,13 +113,17 @@ import com.tnyfishy.sk.ui.theme.StreakSaverTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 class MainActivity : ComponentActivity() {
@@ -117,9 +139,14 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val repo = remember { StreakRepository.getInstance(applicationContext) }
-            val snapshot by repo.state.collectAsStateWithLifecycle()
+            val dynamicColorFlow = remember(repo) {
+                repo.state.map { it.useDynamicColor }.distinctUntilChanged()
+            }
+            val useDynamicColor by dynamicColorFlow.collectAsStateWithLifecycle(
+                initialValue = repo.getUseDynamicColor()
+            )
 
-            StreakSaverTheme(dynamicColor = snapshot.useDynamicColor) {
+            StreakSaverTheme(dynamicColor = useDynamicColor) {
                 StreakSaverRoot(
                     activity = this,
                     repo = repo,
@@ -155,21 +182,23 @@ private fun StreakSaverRoot(
     windowFocusSignal: MutableStateFlow<Int>
 ) {
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val snapshot by repo.state.collectAsStateWithLifecycle()
     val liveRun by repo.liveRun.collectAsStateWithLifecycle()
     val scanState by TikTokChatScanner.scanState.collectAsStateWithLifecycle()
     val focusTick by windowFocusSignal.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
+    val saveableStateHolder = rememberSaveableStateHolder()
     val motion = MaterialTheme.motionScheme
 
     var selectedTabIndex by rememberSaveable { mutableIntStateOf(0) }
     var showNotifRationale by remember { mutableStateOf(false) }
+    var dayIso by remember { mutableStateOf(LocalDate.now().toString()) }
 
     var hasNotifPerm by remember { mutableStateOf(checkNotificationPermission(context)) }
     var hasExactAlarmPerm by remember { mutableStateOf(StreakScheduler.canScheduleExactAlarms(context)) }
     var hasBatteryExempt by remember { mutableStateOf(StreakScheduler.isIgnoringBatteryOptimizations(context)) }
-    var clockTick by remember { mutableIntStateOf(0) }
 
     // Adaptive breakpoint: WideNavigationRail at >= 600dp, ShortNavigationBar on compact phones
     val density = LocalDensity.current
@@ -253,6 +282,7 @@ private fun StreakSaverRoot(
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
+                dayIso = LocalDate.now().toString()
                 refreshPermissionsWithDelayedFollowUp()
                 refreshSessionAndNicknameAsync()
             }
@@ -269,10 +299,26 @@ private fun StreakSaverRoot(
 
     LaunchedEffect(Unit) {
         refreshPermissionsNow()
-        launch { refreshSessionAndNicknameAsync(forceProfileSync = true) }
+        refreshSessionAndNicknameAsync(forceProfileSync = true)
+    }
+
+    // Single-shot wait until local midnight so dayIso refreshes even if app stays continuously open
+    LaunchedEffect(dayIso) {
         while (isActive) {
-            delay(30_000L)
-            clockTick++
+            val zone = ZoneId.systemDefault()
+            val nowMillis = System.currentTimeMillis()
+            val nextMidnightMillis = LocalDate.now(zone)
+                .plusDays(1)
+                .atStartOfDay(zone)
+                .toInstant()
+                .toEpochMilli()
+            val waitMs = (nextMidnightMillis - nowMillis).coerceAtLeast(1_000L) + 250L
+            delay(waitMs)
+            val updatedIso = LocalDate.now(ZoneId.systemDefault()).toString()
+            if (updatedIso != dayIso) {
+                dayIso = updatedIso
+                break
+            }
         }
     }
 
@@ -377,20 +423,15 @@ private fun StreakSaverRoot(
         }
     }
 
-    val nextRunMillis = remember(
-        snapshot.isScheduled,
-        snapshot.useFixedTime,
-        snapshot.fixedTimeHour,
-        snapshot.fixedTimeMinute,
-        snapshot.intervalHours,
-        snapshot.lastRunMillis,
-        clockTick
-    ) {
-        repo.calculateNextRunMillis()
+    val retryableFailedIds = remember(snapshot.runHistory, snapshot.friends, dayIso) {
+        repo.getRetryableFailedFriendIdsToday()
     }
 
-    val retryableFailedIds = remember(snapshot.runHistory, snapshot.friends, clockTick) {
-        repo.getRetryableFailedFriendIdsToday()
+    val selectTab: (Int) -> Unit = { index ->
+        if (selectedTabIndex != index) {
+            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            selectedTabIndex = index
+        }
     }
 
     val tabContent: @Composable (Modifier) -> Unit = { contentModifier ->
@@ -398,147 +439,176 @@ private fun StreakSaverRoot(
             AnimatedContent(
                 targetState = MainTab.entries[selectedTabIndex],
                 transitionSpec = {
-                    fadeIn(motion.defaultEffectsSpec()) togetherWith fadeOut(motion.fastEffectsSpec())
+                    val forward = targetState.ordinal >= initialState.ordinal
+                    val offsetPx: (Int) -> Int = { fullWidth ->
+                        val delta = (fullWidth / 16).coerceIn(12, 36)
+                        if (forward) delta else -delta
+                    }
+                    (fadeIn(motion.defaultEffectsSpec()) + slideInHorizontally(motion.fastSpatialSpec(), offsetPx)) togetherWith
+                        (fadeOut(motion.fastEffectsSpec()) + slideOutHorizontally(motion.fastSpatialSpec()) { -offsetPx(it) })
                 },
                 label = "main_tabs"
             ) { tab ->
-                when (tab) {
-                    MainTab.DASHBOARD -> DashboardScreen(
-                        snapshot = snapshot,
-                        liveRun = liveRun,
-                        nextRunMillis = nextRunMillis,
-                        retryableFailedIds = retryableFailedIds,
-                        missingNotificationPermission = !hasNotifPerm,
-                        missingExactAlarmPermission = !hasExactAlarmPerm,
-                        missingBatteryExemption = !hasBatteryExempt,
-                        onOpenLogin = { openLoginActivity() },
-                        onRunNow = {
-                            if (!hasNotifPerm && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                requestNotifPermissionSafely()
-                            }
-                            val started = StreakScheduler.runNow(context)
-                            scope.launch {
-                                snackbarHostState.showSnackbar(
-                                    if (started) "Đã khởi chạy gửi Streak!"
-                                    else "Đang có một phiên gửi hoạt động."
-                                )
-                            }
-                        },
-                        onRetryFailed = {
-                            val started = StreakScheduler.runFailedTargets(context, retryableFailedIds)
-                            scope.launch {
-                                snackbarHostState.showSnackbar(
-                                    if (started) "Đang thử lại ${retryableFailedIds.size} mục lỗi..."
-                                    else "Không thể bắt đầu thử lại lúc này."
-                                )
-                            }
-                        },
-                        onStopRun = {
-                            StreakScheduler.stopService(context)
-                            scope.launch { snackbarHostState.showSnackbar("Đang dừng tác vụ...") }
-                        },
-                        onMessageChanged = { repo.setMessageText(it) },
-                        onDisableRandomize = { repo.setRandomizeMessages(false) },
-                        onRequestNotification = { requestNotifPermissionSafely() },
-                        onRequestExactAlarm = { StreakScheduler.requestExactAlarmPermission(context) },
-                        onRequestBatteryExemption = { StreakScheduler.requestBatteryOptimizationExemption(context) }
-                    )
+                saveableStateHolder.SaveableStateProvider(key = tab.name) {
+                    when (tab) {
+                        MainTab.DASHBOARD -> DashboardScreen(
+                            snapshot = snapshot,
+                            liveRun = liveRun,
+                            computeNextRunMillis = { repo.calculateNextRunMillis() },
+                            retryableFailedIds = retryableFailedIds,
+                            missingNotificationPermission = !hasNotifPerm,
+                            missingExactAlarmPermission = !hasExactAlarmPerm,
+                            missingBatteryExemption = !hasBatteryExempt,
+                            dayIso = dayIso,
+                            onOpenLogin = { openLoginActivity() },
+                            onRunNow = {
+                                if (!hasNotifPerm && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                    requestNotifPermissionSafely()
+                                }
+                                val started = StreakScheduler.runNow(context)
+                                scope.launch {
+                                    snackbarHostState.showSnackbar(
+                                        if (started) "Đã khởi chạy gửi Streak!"
+                                        else "Đang có một phiên gửi hoạt động."
+                                    )
+                                }
+                            },
+                            onRetryFailed = {
+                                val started = StreakScheduler.runFailedTargets(context, retryableFailedIds)
+                                scope.launch {
+                                    snackbarHostState.showSnackbar(
+                                        if (started) "Đang thử lại ${retryableFailedIds.size} mục lỗi..."
+                                        else "Không thể bắt đầu thử lại lúc này."
+                                    )
+                                }
+                            },
+                            onStopRun = {
+                                StreakScheduler.stopService(context)
+                                scope.launch { snackbarHostState.showSnackbar("Đang dừng tác vụ...") }
+                            },
+                            onMessageChanged = { repo.setMessageText(it) },
+                            onDisableRandomize = { repo.setRandomizeMessages(false) },
+                            onRequestNotification = { requestNotifPermissionSafely() },
+                            onRequestExactAlarm = { StreakScheduler.requestExactAlarmPermission(context) },
+                            onRequestBatteryExemption = { StreakScheduler.requestBatteryOptimizationExemption(context) }
+                        )
 
-                    MainTab.FRIENDS -> FriendsScreen(
-                        friends = snapshot.friends,
-                        isRunning = liveRun.isRunning,
-                        isSessionValid = snapshot.isSessionValid,
-                        scanState = scanState,
-                        onOpenLogin = { openLoginActivity() },
-                        onStartScanChats = { TikTokChatScanner.startScan(context) },
-                        onCancelScanChats = { TikTokChatScanner.cancelScan() },
-                        onAddScannedChats = { chosen ->
-                            val addedCount = repo.addScannedChats(chosen)
-                            scope.launch {
-                                snackbarHostState.showSnackbar("Đã thêm $addedCount tài khoản vào danh sách!")
-                            }
-                        },
-                        onAddFriend = { u, d -> repo.addFriend(u, d) },
-                        onAddGroup = { g -> repo.addGroup(g) },
-                        onUpdateFriend = { repo.updateFriend(it) },
-                        onDeleteFriend = { repo.removeFriend(it) },
-                        onSetAllEnabled = { isGroup, enabled -> repo.setAllEnabled(isGroup, enabled) },
-                        onClearAllByType = { isGroup -> repo.clearAllByType(isGroup) },
-                        onImportJson = {
-                            importJsonLauncher.launch(arrayOf("application/json", "*/*"))
-                        },
-                        onExportJson = {
-                            val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.getDefault()).format(Date())
-                            shareTextFile(
-                                fileName = "streak_friends_$stamp.json",
-                                content = repo.exportFriendsJson(),
-                                mimeType = "application/json",
-                                title = "Xuất danh sách bạn bè Streak"
-                            )
-                        }
-                    )
-
-                    MainTab.HISTORY -> HistoryScreen(
-                        history = snapshot.runHistory,
-                        hasLogs = liveRun.logs.isNotEmpty(),
-                        onExportLogs = {
-                            val logs = repo.getLiveLogs()
-                            if (logs.isEmpty()) {
-                                scope.launch { snackbarHostState.showSnackbar("Chưa có log để xuất.") }
-                            } else {
-                                val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.getDefault()).format(Date())
+                        MainTab.FRIENDS -> FriendsScreen(
+                            friends = snapshot.friends,
+                            isRunning = liveRun.isRunning,
+                            isSessionValid = snapshot.isSessionValid,
+                            scanState = scanState,
+                            dayIso = dayIso,
+                            onOpenLogin = { openLoginActivity() },
+                            onStartScanChats = { TikTokChatScanner.startScan(context) },
+                            onCancelScanChats = { TikTokChatScanner.cancelScan() },
+                            onAddScannedChats = { chosen ->
+                                val addedCount = repo.addScannedChats(chosen)
+                                scope.launch {
+                                    snackbarHostState.showSnackbar("Đã thêm $addedCount tài khoản vào danh sách!")
+                                }
+                            },
+                            onAddFriend = { u, d -> repo.addFriend(u, d) },
+                            onAddGroup = { g -> repo.addGroup(g) },
+                            onUpdateFriend = { repo.updateFriend(it) },
+                            onDeleteFriend = { repo.removeFriend(it) },
+                            onSendSingleFriend = { entry ->
+                                if (!snapshot.isSessionValid) {
+                                    openLoginActivity()
+                                    scope.launch {
+                                        snackbarHostState.showSnackbar("Cần đăng nhập TikTok trước khi gửi.")
+                                    }
+                                } else {
+                                    if (!hasNotifPerm && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                        requestNotifPermissionSafely()
+                                    }
+                                    val started = StreakScheduler.runFailedTargets(context, listOf(entry.id))
+                                    scope.launch {
+                                        snackbarHostState.showSnackbar(
+                                            if (started) "Đang gửi streak riêng cho ${entry.effectiveLabel}..."
+                                            else "Đang có một phiên gửi hoạt động."
+                                        )
+                                    }
+                                }
+                            },
+                            onSetEnabledByIds = { ids, enabled -> repo.setEnabledByIds(ids, enabled) },
+                            onClearAllByType = { isGroup -> repo.clearAllByType(isGroup) },
+                            onImportJson = {
+                                importJsonLauncher.launch(arrayOf("application/json", "*/*"))
+                            },
+                            onExportJson = {
+                                val stamp = LocalDateTime.now().format(EXPORT_STAMP_FORMATTER)
                                 shareTextFile(
-                                    fileName = "streak_logs_$stamp.txt",
-                                    content = logs.joinToString("\n"),
-                                    mimeType = "text/plain",
-                                    title = "Xuất log Streak Keeper"
+                                    fileName = "streak_friends_$stamp.json",
+                                    content = repo.exportFriendsJson(),
+                                    mimeType = "application/json",
+                                    title = "Xuất danh sách bạn bè Streak"
                                 )
                             }
-                        },
-                        onClearHistory = {
-                            repo.clearRunHistory()
-                            scope.launch { snackbarHostState.showSnackbar("Đã xóa lịch sử và log.") }
-                        }
-                    )
+                        )
 
-                    MainTab.SETTINGS -> SettingsScreen(
-                        snapshot = snapshot,
-                        onDisplayNameChanged = { repo.setDisplayName(it) },
-                        onOpenLogin = { openLoginActivity() },
-                        onLogout = {
-                            repo.clearSession()
-                            TikTokChatScanner.resetState()
-                            scope.launch { snackbarHostState.showSnackbar("Đã đăng xuất phiên TikTok.") }
-                        },
-                        onScheduleToggled = { enabled ->
-                            if (enabled) StreakScheduler.scheduleNextRun(context)
-                            else StreakScheduler.cancelSchedule(context)
-                        },
-                        onUseFixedTimeToggled = { fixed ->
-                            repo.setUseFixedTime(fixed)
-                            if (repo.isScheduled()) StreakScheduler.scheduleNextRun(context)
-                        },
-                        onFixedTimeChanged = { h, m ->
-                            repo.setFixedTime(h, m)
-                            if (repo.isScheduled() && repo.getUseFixedTime()) {
-                                StreakScheduler.scheduleNextRun(context)
+                        MainTab.HISTORY -> HistoryScreen(
+                            history = snapshot.runHistory,
+                            hasLogs = liveRun.logs.isNotEmpty(),
+                            onExportLogs = {
+                                val logs = repo.getLiveLogs()
+                                if (logs.isEmpty()) {
+                                    scope.launch { snackbarHostState.showSnackbar("Chưa có log để xuất.") }
+                                } else {
+                                    val stamp = LocalDateTime.now().format(EXPORT_STAMP_FORMATTER)
+                                    shareTextFile(
+                                        fileName = "streak_logs_$stamp.txt",
+                                        content = logs.joinToString("\n"),
+                                        mimeType = "text/plain",
+                                        title = "Xuất log Streak Keeper"
+                                    )
+                                }
+                            },
+                            onClearHistory = {
+                                repo.clearRunHistory()
+                                scope.launch { snackbarHostState.showSnackbar("Đã xóa lịch sử và log.") }
                             }
-                        },
-                        onIntervalHoursChanged = { hours ->
-                            repo.setIntervalHours(hours)
-                            if (repo.isScheduled() && !repo.getUseFixedTime()) {
-                                StreakScheduler.scheduleNextRun(context)
-                            }
-                        },
-                        onRandomizeMessagesToggled = { repo.setRandomizeMessages(it) },
-                        onSkipUnreachableToggled = { repo.setSkipUnreachableUsers(it) },
-                        onSkipIfStreakLitTodayToggled = { repo.setSkipIfStreakLitToday(it) },
-                        onSendOnBatteryLowToggled = { repo.setSendOnBatteryLow(it) },
-                        onChatPriorityChanged = { repo.setChatPriority(it) },
-                        onDynamicColorToggled = { repo.setUseDynamicColor(it) },
-                        onOpenHyperOsAutostart = { StreakScheduler.openHyperOsAutostart(context) },
-                        onOpenHyperOsBattery = { StreakScheduler.openHyperOsBatterySettings(context) }
-                    )
+                        )
+
+                        MainTab.SETTINGS -> SettingsScreen(
+                            snapshot = snapshot,
+                            onDisplayNameChanged = { repo.setDisplayName(it) },
+                            onOpenLogin = { openLoginActivity() },
+                            onLogout = {
+                                repo.clearSession()
+                                TikTokChatScanner.resetState()
+                                scope.launch { snackbarHostState.showSnackbar("Đã đăng xuất phiên TikTok.") }
+                            },
+                            onScheduleToggled = { enabled ->
+                                if (enabled) StreakScheduler.scheduleNextRun(context)
+                                else StreakScheduler.cancelSchedule(context)
+                            },
+                            onUseFixedTimeToggled = { fixed ->
+                                repo.setUseFixedTime(fixed)
+                                if (repo.isScheduled()) StreakScheduler.scheduleNextRun(context)
+                            },
+                            onFixedTimeChanged = { h, m ->
+                                repo.setFixedTime(h, m)
+                                if (repo.isScheduled() && repo.getUseFixedTime()) {
+                                    StreakScheduler.scheduleNextRun(context)
+                                }
+                            },
+                            onIntervalHoursChanged = { hours ->
+                                repo.setIntervalHours(hours)
+                                if (repo.isScheduled() && !repo.getUseFixedTime()) {
+                                    StreakScheduler.scheduleNextRun(context)
+                                }
+                            },
+                            onRandomizeMessagesToggled = { repo.setRandomizeMessages(it) },
+                            onSkipUnreachableToggled = { repo.setSkipUnreachableUsers(it) },
+                            onSkipIfStreakLitTodayToggled = { repo.setSkipIfStreakLitToday(it) },
+                            onSendOnBatteryLowToggled = { repo.setSendOnBatteryLow(it) },
+                            onChatPriorityChanged = { repo.setChatPriority(it) },
+                            onDynamicColorToggled = { repo.setUseDynamicColor(it) },
+                            onOpenHyperOsAutostart = { StreakScheduler.openHyperOsAutostart(context) },
+                            onOpenHyperOsBattery = { StreakScheduler.openHyperOsBatterySettings(context) }
+                        )
+                    }
                 }
             }
         }
@@ -550,21 +620,46 @@ private fun StreakSaverRoot(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         bottomBar = {
             if (!useWideRail) {
+                val maxNavFontScale = if (windowWidthDp < 390.dp) 1.30f else 1.44f
+                val navLabelDensity = remember(density, maxNavFontScale) {
+                    Density(
+                        density = density.density,
+                        fontScale = density.fontScale.coerceAtMost(maxNavFontScale)
+                    )
+                }
                 ShortNavigationBar(
                     containerColor = MaterialTheme.colorScheme.surfaceContainer
                 ) {
                     MainTab.entries.forEachIndexed { index, tab ->
                         val selected = selectedTabIndex == index
+                        val showLiveBadge = tab == MainTab.DASHBOARD && liveRun.isRunning && !selected
                         ShortNavigationBarItem(
                             selected = selected,
-                            onClick = { selectedTabIndex = index },
+                            onClick = { selectTab(index) },
                             icon = {
-                                Icon(
-                                    imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                    contentDescription = null
-                                )
+                                BadgedBox(
+                                    badge = {
+                                        if (showLiveBadge) {
+                                            Badge(containerColor = MaterialTheme.colorScheme.primary)
+                                        }
+                                    }
+                                ) {
+                                    Icon(
+                                        imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                        contentDescription = null
+                                    )
+                                }
                             },
-                            label = { Text(tab.label) }
+                            label = {
+                                CompositionLocalProvider(LocalDensity provides navLabelDensity) {
+                                    Text(
+                                        text = tab.label,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
                         )
                     }
                 }
@@ -576,6 +671,9 @@ private fun StreakSaverRoot(
             Row(modifier = Modifier.fillMaxSize()) {
                 WideNavigationRail(
                     state = railState,
+                    colors = WideNavigationRailDefaults.colors(
+                        containerColor = MaterialTheme.colorScheme.surfaceContainer
+                    ),
                     header = {
                         IconButton(
                             onClick = {
@@ -595,27 +693,53 @@ private fun StreakSaverRoot(
                 ) {
                     MainTab.entries.forEachIndexed { index, tab ->
                         val selected = selectedTabIndex == index
+                        val showLiveBadge = tab == MainTab.DASHBOARD && liveRun.isRunning && !selected
                         WideNavigationRailItem(
                             selected = selected,
-                            onClick = { selectedTabIndex = index },
+                            onClick = { selectTab(index) },
                             icon = {
-                                Icon(
-                                    imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                    contentDescription = null
+                                BadgedBox(
+                                    badge = {
+                                        if (showLiveBadge) {
+                                            Badge(containerColor = MaterialTheme.colorScheme.primary)
+                                        }
+                                    }
+                                ) {
+                                    Icon(
+                                        imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                        contentDescription = null
+                                    )
+                                }
+                            },
+                            label = {
+                                Text(
+                                    text = tab.label,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             },
-                            label = { Text(tab.label) },
                             railExpanded = railExpanded
                         )
                     }
                 }
-                tabContent(Modifier.weight(1f).fillMaxSize())
+                val wideContentInsets = WindowInsets.systemBars
+                    .union(WindowInsets.displayCutout)
+                    .only(WindowInsetsSides.End + WindowInsetsSides.Bottom)
+                tabContent(
+                    Modifier
+                        .weight(1f)
+                        .fillMaxSize()
+                        .windowInsetsPadding(wideContentInsets)
+                        .consumeWindowInsets(wideContentInsets)
+                )
             }
         } else {
             tabContent(
                 Modifier
                     .fillMaxSize()
                     .padding(bottom = innerPadding.calculateBottomPadding())
+                    .consumeWindowInsets(innerPadding)
             )
         }
     }
@@ -645,6 +769,9 @@ private fun StreakSaverRoot(
         )
     }
 }
+
+private val EXPORT_STAMP_FORMATTER: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("yyyyMMdd_HHmm", Locale.getDefault())
 
 private fun checkNotificationPermission(context: Context): Boolean {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true

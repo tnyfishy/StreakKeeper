@@ -4,6 +4,7 @@ object AppConstants {
     const val ACTION_STREAK_ALARM = "com.tnyfishy.sk.ACTION_STREAK_ALARM"
     const val ACTION_STOP_SERVICE = "com.tnyfishy.sk.ACTION_STOP_SERVICE"
     const val EXTRA_TARGET_FRIEND_IDS = "target_friend_ids"
+    const val EXTRA_AUTO_RESUME_AFTER_LOGIN = "auto_resume_after_login"
 
     const val LOGIN_URL = "https://www.tiktok.com/login"
     const val MESSAGES_URL = "https://www.tiktok.com/messages?lang=en"
@@ -20,6 +21,7 @@ object AppConstants {
     const val FAILURE_REASON_NO_NETWORK = "no_network"
     const val FAILURE_REASON_SEND_ERROR = "send_error"
     const val USER_NOT_FOUND_ERROR = "User not found in chat list"
+    const val CAPTCHA_REQUIRED_ERROR = "TikTok yêu cầu xác minh Captcha"
 
     val BUILT_IN_STREAK_MESSAGES: List<String> = listOf(
         "Streak", "streak", "streakk", "streaak", "streaakkk",

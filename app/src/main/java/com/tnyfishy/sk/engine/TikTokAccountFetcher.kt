@@ -26,10 +26,12 @@ object TikTokAccountFetcher {
     suspend fun fetchAndStoreDisplayName(context: Context): String? = withContext(Dispatchers.IO) {
         val repo = StreakRepository.getInstance(context)
         val cookies = runCatching {
-            CookieManager.getInstance().getCookie("https://www.tiktok.com")
+            val cm = CookieManager.getInstance()
+            cm.getCookie("https://www.tiktok.com")?.takeIf { TikTokWebViewHelper.hasSessionCookieInString(it) }
+                ?: cm.getCookie("https://tiktok.com").orEmpty()
         }.getOrNull().orEmpty()
 
-        if (!cookies.contains("sessionid=")) return@withContext null
+        if (!TikTokWebViewHelper.hasSessionCookieInString(cookies)) return@withContext null
         val ua = repo.getLoginUserAgent()
 
         // 1) Primary: __UNIVERSAL_DATA_FOR_REHYDRATION__ on /messages or /foryou
@@ -87,18 +89,7 @@ object TikTokAccountFetcher {
                     user.optString("nickname")
                 ).firstOrNull { isValidDisplayName(it) }?.trim()
 
-                var avatar: String? = null
-                val uriArr = user.optJSONArray("avatarUri")
-                if (uriArr != null && uriArr.length() > 0) {
-                    avatar = uriArr.optString(0).takeIf { it.startsWith("http", true) }
-                }
-                if (avatar.isNullOrBlank()) {
-                    avatar = listOf(
-                        user.optString("avatarThumb"),
-                        user.optString("avatarMedium"),
-                        user.optString("avatarLarger")
-                    ).firstOrNull { it.startsWith("http", true) }
-                }
+                val avatar = extractAvatarUrl(user, "avatarUri", "avatarThumb", "avatarMedium", "avatarLarger")
 
                 if (nick != null || avatar != null) TikTokAccountProfile(nick, avatar) else null
             } finally {
@@ -129,11 +120,7 @@ object TikTokAccountFetcher {
                     data.optString("nickname"),
                     data.optString("nick_name")
                 ).firstOrNull { isValidDisplayName(it) }?.trim()
-                val avatar = listOf(
-                    data.optString("avatar_url"),
-                    data.optString("avatar_thumb"),
-                    data.optString("avatar")
-                ).firstOrNull { it.startsWith("http", ignoreCase = true) }?.trim()
+                val avatar = extractAvatarUrl(data, "avatar_url", "avatar_thumb", "avatar_medium", "avatar")
                 if (nick != null || avatar != null) TikTokAccountProfile(nick, avatar) else null
             } finally {
                 conn.disconnect()
@@ -141,6 +128,28 @@ object TikTokAccountFetcher {
         }.onFailure {
             Log.d(TAG, "passport account info failed: ${it.message}")
         }.getOrNull()
+    }
+
+    private fun extractAvatarUrl(obj: JSONObject, vararg keys: String): String? {
+        for (key in keys) {
+            val raw = obj.opt(key) ?: continue
+            when (raw) {
+                is String -> raw.trim().takeIf { it.startsWith("http", ignoreCase = true) }?.let { return it }
+                is org.json.JSONArray -> {
+                    if (raw.length() > 0) {
+                        raw.optString(0).trim().takeIf { it.startsWith("http", ignoreCase = true) }?.let { return it }
+                    }
+                }
+                is JSONObject -> {
+                    val list = raw.optJSONArray("url_list") ?: raw.optJSONArray("urlList") ?: raw.optJSONArray("urls")
+                    if (list != null && list.length() > 0) {
+                        list.optString(0).trim().takeIf { it.startsWith("http", ignoreCase = true) }?.let { return it }
+                    }
+                    raw.optString("uri").trim().takeIf { it.startsWith("http", ignoreCase = true) }?.let { return it }
+                }
+            }
+        }
+        return null
     }
 
     fun isValidDisplayName(raw: String?): Boolean {

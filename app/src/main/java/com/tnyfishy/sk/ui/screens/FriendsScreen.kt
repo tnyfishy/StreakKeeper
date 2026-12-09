@@ -1,11 +1,22 @@
 package com.tnyfishy.sk.ui.screens
 
 import android.content.Context
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -20,12 +31,13 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Clear
@@ -52,6 +64,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ButtonGroupDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.ContainedLoadingIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -89,7 +102,6 @@ import androidx.compose.material3.animateFloatingActionButton
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -101,9 +113,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
@@ -112,6 +128,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.traversalIndex
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.navigationevent.NavigationEventInfo
 import androidx.navigationevent.compose.NavigationBackHandler
@@ -121,8 +138,10 @@ import com.tnyfishy.sk.engine.ChatScanState
 import com.tnyfishy.sk.engine.ScannedChat
 import com.tnyfishy.sk.ui.FormatUtils
 import com.tnyfishy.sk.ui.components.TikTokAvatar
+import java.time.LocalDate
+import java.time.ZoneId
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun FriendsScreen(
     friends: List<FriendConfig>,
@@ -137,14 +156,17 @@ fun FriendsScreen(
     onAddGroup: (groupName: String) -> Result<FriendConfig>,
     onUpdateFriend: (FriendConfig) -> Unit,
     onDeleteFriend: (String) -> Unit,
-    onSetAllEnabled: (isGroup: Boolean, enabled: Boolean) -> Unit,
+    onSendSingleFriend: (FriendConfig) -> Unit,
+    onSetEnabledByIds: (Set<String>, Boolean) -> Unit,
     onClearAllByType: (isGroup: Boolean) -> Unit,
     onImportJson: () -> Unit,
     onExportJson: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    dayIso: String = LocalDate.now().toString()
 ) {
     var showGroupsTab by rememberSaveable { mutableStateOf(false) }
-    var searchQuery by remember { mutableStateOf("") }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    var statusFilter by rememberSaveable { mutableIntStateOf(0) }
     var showAddDialog by remember { mutableStateOf(false) }
     var showScanSheet by remember { mutableStateOf(false) }
     var editingEntry by remember { mutableStateOf<FriendConfig?>(null) }
@@ -161,29 +183,70 @@ fun FriendsScreen(
     )
 
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val listState = rememberLazyListState()
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val motion = MaterialTheme.motionScheme
 
-    val fabVisible by remember {
+    // Hoist expensive polygon shapes and date context once above LazyColumn (refreshes across midnight via dayIso)
+    val friendAvatarShape = MaterialShapes.Cookie9Sided.toShape()
+    val groupAvatarShape = MaterialShapes.Clover4Leaf.toShape()
+    val zone = remember(dayIso) { ZoneId.systemDefault() }
+    val today = remember(dayIso) { runCatching { LocalDate.parse(dayIso) }.getOrElse { LocalDate.now(zone) } }
+    val todayIso = remember(today) { today.toString() }
+
+    // Scroll-direction aware FAB visibility: stays visible at top, bottom, and whenever scrolling up
+    // Plain non-snapshot vars avoid mutating MutableState inside derivedStateOf
+    val fabVisible by remember(listState) {
+        var prevIndex = 0
+        var prevOffset = 0
         derivedStateOf {
-            listState.firstVisibleItemIndex == 0 || !listState.canScrollForward
+            val curIdx = listState.firstVisibleItemIndex
+            val curOff = listState.firstVisibleItemScrollOffset
+            val scrollingUp = curIdx < prevIndex || (curIdx == prevIndex && curOff <= prevOffset)
+            prevIndex = curIdx
+            prevOffset = curOff
+            curIdx == 0 || scrollingUp || !listState.canScrollForward
         }
     }
 
     val totalCount = friends.size
     val enabledCount = remember(friends) { friends.count { it.isEnabled } }
-    val sentTodayCount = remember(friends) {
-        friends.count { FormatUtils.isToday(it.lastMessageSentMillis) || it.streakLitToday }
+    val sentTodayCount = remember(friends, today, todayIso, zone) {
+        friends.count { FormatUtils.isToday(it.lastMessageSentMillis, today, zone) || it.isLitOn(todayIso) }
     }
     val dmCount = remember(friends) { friends.count { !it.isGroup } }
     val grpCount = remember(friends) { friends.count { it.isGroup } }
 
-    val filtered = remember(friends, showGroupsTab, searchQuery) {
-        val byType = friends.filter { it.isGroup == showGroupsTab }
+    val byType = remember(friends, showGroupsTab) {
+        friends.filter { it.isGroup == showGroupsTab }
+    }
+    val pendingTabCount = remember(byType, today, todayIso, zone) {
+        byType.count {
+            it.isEnabled &&
+                !FormatUtils.isToday(it.lastMessageSentMillis, today, zone) &&
+                !it.isLitOn(todayIso)
+        }
+    }
+    val errorTabCount = remember(byType) { byType.count { it.consecutiveFailures > 0 } }
+    val disabledTabCount = remember(byType) { byType.count { !it.isEnabled } }
+    val showFilterChips = byType.isNotEmpty() &&
+        (pendingTabCount > 0 || errorTabCount > 0 || disabledTabCount > 0 || statusFilter != 0)
+
+    val filtered = remember(byType, statusFilter, searchQuery, today, todayIso, zone) {
+        val byStatus = when (statusFilter) {
+            1 -> byType.filter {
+                it.isEnabled &&
+                    !FormatUtils.isToday(it.lastMessageSentMillis, today, zone) &&
+                    !it.isLitOn(todayIso)
+            }
+            2 -> byType.filter { it.consecutiveFailures > 0 }
+            3 -> byType.filter { !it.isEnabled }
+            else -> byType
+        }
         val q = searchQuery.trim()
-        if (q.isEmpty()) byType
-        else byType.filter {
+        if (q.isEmpty()) byStatus
+        else byStatus.filter {
             it.username.contains(q, ignoreCase = true) ||
                 it.displayName.contains(q, ignoreCase = true)
         }
@@ -197,6 +260,10 @@ fun FriendsScreen(
             onStartScanChats()
         }
     }
+
+    val itemWidthModifier = Modifier
+        .widthIn(max = 720.dp)
+        .fillMaxWidth()
 
     Scaffold(
         modifier = modifier
@@ -234,7 +301,7 @@ fun FriendsScreen(
                                 enabled = !isRunning && filtered.isNotEmpty(),
                                 onClick = {
                                     overflowExpanded = false
-                                    onSetAllEnabled(showGroupsTab, true)
+                                    onSetEnabledByIds(filtered.map { it.id }.toSet(), true)
                                 }
                             )
                             DropdownMenuItem(
@@ -243,7 +310,7 @@ fun FriendsScreen(
                                 enabled = !isRunning && filtered.isNotEmpty(),
                                 onClick = {
                                     overflowExpanded = false
-                                    onSetAllEnabled(showGroupsTab, false)
+                                    onSetEnabledByIds(filtered.map { it.id }.toSet(), false)
                                 }
                             )
                             HorizontalDivider()
@@ -285,32 +352,38 @@ fun FriendsScreen(
                     .fillMaxSize()
                     .consumeWindowInsets(innerPadding)
                     .imePadding(),
+                horizontalAlignment = Alignment.CenterHorizontally,
                 contentPadding = PaddingValues(
                     start = 16.dp,
                     end = 16.dp,
                     top = innerPadding.calculateTopPadding() + 8.dp,
-                    bottom = 104.dp
+                    bottom = 108.dp
                 ),
                 verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap)
             ) {
                 // Connected ToggleButton group (with RadioButton semantics)
                 item(key = "mode_switch", contentType = "mode_switch") {
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
+                        modifier = itemWidthModifier
                             .padding(bottom = 10.dp),
                         horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween)
                     ) {
                         ToggleButton(
                             checked = !showGroupsTab,
-                            onCheckedChange = { if (it) showGroupsTab = false },
+                            onCheckedChange = {
+                                if (it && showGroupsTab) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    showGroupsTab = false
+                                }
+                            },
                             shapes = ButtonGroupDefaults.connectedLeadingButtonShapes(),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                             modifier = Modifier
                                 .weight(1f)
                                 .semantics { role = Role.RadioButton }
                         ) {
                             Icon(Icons.Rounded.Person, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(8.dp))
+                            Spacer(Modifier.width(6.dp))
                             Text(
                                 "Bạn bè ($dmCount)",
                                 maxLines = 1,
@@ -319,14 +392,20 @@ fun FriendsScreen(
                         }
                         ToggleButton(
                             checked = showGroupsTab,
-                            onCheckedChange = { if (it) showGroupsTab = true },
+                            onCheckedChange = {
+                                if (it && !showGroupsTab) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    showGroupsTab = true
+                                }
+                            },
                             shapes = ButtonGroupDefaults.connectedTrailingButtonShapes(),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                             modifier = Modifier
                                 .weight(1f)
                                 .semantics { role = Role.RadioButton }
                         ) {
                             Icon(Icons.Rounded.Group, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(8.dp))
+                            Spacer(Modifier.width(6.dp))
                             Text(
                                 "Nhóm ($grpCount)",
                                 maxLines = 1,
@@ -344,7 +423,9 @@ fun FriendsScreen(
                         placeholder = {
                             Text(
                                 text = if (showGroupsTab) "Tìm tên nhóm chat..." else "Tìm @username hoặc tên...",
-                                style = MaterialTheme.typography.bodyLarge
+                                style = MaterialTheme.typography.bodyLarge,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         },
                         leadingIcon = {
@@ -375,10 +456,82 @@ fun FriendsScreen(
                             disabledIndicatorColor = Color.Transparent,
                             errorIndicatorColor = Color.Transparent
                         ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(bottom = 12.dp)
+                        modifier = itemWidthModifier
+                            .padding(bottom = if (showFilterChips) 8.dp else 12.dp)
                     )
+                }
+
+                if (showFilterChips) {
+                    item(key = "status_filters", contentType = "status_filters") {
+                        FlowRow(
+                            modifier = itemWidthModifier.padding(bottom = 10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            FilterChip(
+                                selected = statusFilter == 0,
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    statusFilter = 0
+                                },
+                                label = {
+                                    Text(
+                                        "Tất cả (${byType.size})",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            )
+                            if (pendingTabCount > 0 || statusFilter == 1) {
+                                FilterChip(
+                                    selected = statusFilter == 1,
+                                    onClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        statusFilter = if (statusFilter == 1) 0 else 1
+                                    },
+                                    label = {
+                                        Text(
+                                            "Chưa gửi ($pendingTabCount)",
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                )
+                            }
+                            if (errorTabCount > 0 || statusFilter == 2) {
+                                FilterChip(
+                                    selected = statusFilter == 2,
+                                    onClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        statusFilter = if (statusFilter == 2) 0 else 2
+                                    },
+                                    label = {
+                                        Text(
+                                            "Đang lỗi ($errorTabCount)",
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                )
+                            }
+                            if (disabledTabCount > 0 || statusFilter == 3) {
+                                FilterChip(
+                                    selected = statusFilter == 3,
+                                    onClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        statusFilter = if (statusFilter == 3) 0 else 3
+                                    },
+                                    label = {
+                                        Text(
+                                            "Đang tắt ($disabledTabCount)",
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                )
+                            }
+                        }
+                    }
                 }
 
                 if (filtered.isEmpty()) {
@@ -386,7 +539,7 @@ fun FriendsScreen(
                         Surface(
                             shape = MaterialTheme.shapes.extraLarge,
                             color = MaterialTheme.colorScheme.surfaceContainerLow,
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = itemWidthModifier
                         ) {
                             Column(
                                 modifier = Modifier
@@ -395,10 +548,14 @@ fun FriendsScreen(
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 verticalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
-                                EmptyListShapeBadge(isGroup = showGroupsTab)
+                                EmptyListShapeBadge(
+                                    isGroup = showGroupsTab,
+                                    shape = if (showGroupsTab) groupAvatarShape else friendAvatarShape
+                                )
                                 Text(
                                     text = when {
                                         searchQuery.isNotBlank() -> "Không tìm thấy \"$searchQuery\""
+                                        statusFilter != 0 -> "Không có mục nào khớp bộ lọc"
                                         showGroupsTab -> "Chưa có nhóm chat nào"
                                         else -> "Chưa có bạn bè nào"
                                     },
@@ -406,15 +563,33 @@ fun FriendsScreen(
                                     textAlign = TextAlign.Center
                                 )
                                 Text(
-                                    text = "Quét hộp thư TikTok để lấy tự động tên, ảnh đại diện và số ngày chuỗi, hoặc nhập thủ công.",
+                                    text = if (statusFilter != 0 && searchQuery.isBlank()) {
+                                        "Mọi mục trong tab này không thuộc trạng thái đang lọc. Bạn có thể chuyển về Tất cả để xem đầy đủ."
+                                    } else {
+                                        "Quét hộp thư TikTok để lấy tự động tên, ảnh đại diện và số ngày chuỗi, hoặc nhập thủ công."
+                                    },
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     textAlign = TextAlign.Center
                                 )
-                                if (searchQuery.isBlank()) {
-                                    Row(
-                                        modifier = Modifier.padding(top = 4.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                if (searchQuery.isBlank() && statusFilter != 0) {
+                                    FilledTonalButton(
+                                        onClick = { statusFilter = 0 },
+                                        shapes = ButtonDefaults.shapes()
+                                    ) {
+                                        Text(
+                                            "Xem tất cả",
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                } else if (searchQuery.isBlank()) {
+                                    FlowRow(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(top = 4.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
                                         Button(
                                             onClick = { triggerScan() },
@@ -423,7 +598,11 @@ fun FriendsScreen(
                                         ) {
                                             Icon(Icons.Rounded.Forum, null, Modifier.size(ButtonDefaults.IconSize))
                                             Spacer(Modifier.size(ButtonDefaults.IconSpacing))
-                                            Text("Quét đoạn chat")
+                                            Text(
+                                                "Quét đoạn chat",
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
                                         }
                                         FilledTonalButton(
                                             onClick = { showAddDialog = true },
@@ -432,7 +611,11 @@ fun FriendsScreen(
                                         ) {
                                             Icon(Icons.Rounded.PersonAdd, null, Modifier.size(ButtonDefaults.IconSize))
                                             Spacer(Modifier.size(ButtonDefaults.IconSpacing))
-                                            Text("Nhập tay")
+                                            Text(
+                                                "Nhập tay",
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
                                         }
                                     }
                                 }
@@ -445,16 +628,27 @@ fun FriendsScreen(
                         key = { _, entry -> entry.id },
                         contentType = { _, entry -> if (entry.isGroup) "group_row" else "friend_row" }
                     ) { index, entry ->
+                        val sentToday = FormatUtils.isToday(entry.lastMessageSentMillis, today, zone)
+                        val litToday = entry.isLitOn(todayIso) || sentToday
                         FriendSegmentedRow(
                             entry = entry,
                             index = index,
                             count = filtered.size,
                             isRunning = isRunning,
+                            sentToday = sentToday,
+                            litToday = litToday,
+                            avatarShape = if (entry.isGroup) groupAvatarShape else friendAvatarShape,
                             context = context,
-                            onToggle = { enabled -> onUpdateFriend(entry.copy(isEnabled = enabled)) },
+                            onToggle = { enabled ->
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onUpdateFriend(entry.copy(isEnabled = enabled))
+                            },
+                            onSendSingle = { onSendSingleFriend(entry) },
                             onEdit = { editingEntry = entry },
                             onDelete = { deletingEntry = entry },
-                            modifier = Modifier.animateItem(
+                            modifier = itemWidthModifier.animateItem(
+                                fadeInSpec = motion.defaultEffectsSpec(),
+                                fadeOutSpec = motion.fastEffectsSpec(),
                                 placementSpec = motion.defaultSpatialSpec()
                             )
                         )
@@ -462,14 +656,37 @@ fun FriendsScreen(
                 }
             }
 
-            // M3 Expressive FloatingActionButtonMenu (replaces cluttered dual-button + chip row)
+            // Subtle dim scrim + tap-outside-to-dismiss when FAB menu is expanded
+            AnimatedVisibility(
+                visible = fabMenuExpanded,
+                enter = fadeIn(motion.fastEffectsSpec()),
+                exit = fadeOut(motion.fastEffectsSpec())
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.28f))
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = { fabMenuExpanded = false }
+                        )
+                )
+            }
+
+            // M3 Expressive FloatingActionButtonMenu
             FloatingActionButtonMenu(
                 modifier = Modifier.align(Alignment.BottomEnd),
                 expanded = fabMenuExpanded,
                 button = {
                     ToggleFloatingActionButton(
                         checked = fabMenuExpanded,
-                        onCheckedChange = { if (!isRunning) fabMenuExpanded = it },
+                        onCheckedChange = {
+                            if (!isRunning) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                fabMenuExpanded = it
+                            }
+                        },
                         modifier = Modifier
                             .semantics {
                                 traversalIndex = -1f
@@ -536,6 +753,9 @@ fun FriendsScreen(
         ScannedChatsBottomSheet(
             scanState = scanState,
             existingFriends = friends,
+            friendAvatarShape = friendAvatarShape,
+            groupAvatarShape = groupAvatarShape,
+            context = context,
             onDismiss = {
                 showScanSheet = false
                 if (scanState.isScanning) onCancelScanChats()
@@ -636,16 +856,12 @@ fun FriendsScreen(
     }
 }
 
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun EmptyListShapeBadge(isGroup: Boolean) {
+private fun EmptyListShapeBadge(isGroup: Boolean, shape: Shape) {
     Box(
         modifier = Modifier
             .size(64.dp)
-            .clip(
-                if (isGroup) MaterialShapes.Clover4Leaf.toShape()
-                else MaterialShapes.Cookie9Sided.toShape()
-            )
+            .clip(shape)
             .background(MaterialTheme.colorScheme.secondaryContainer),
         contentAlignment = Alignment.Center
     ) {
@@ -658,20 +874,39 @@ private fun EmptyListShapeBadge(isGroup: Boolean) {
     }
 }
 
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun FriendMaskedAvatar(
     avatarUrl: String,
     label: String,
     isGroup: Boolean,
     enabled: Boolean,
+    shape: Shape,
     context: Context,
-    size: androidx.compose.ui.unit.Dp = 46.dp
+    size: Dp = 46.dp,
+    animateColors: Boolean = true
 ) {
-    val shape = if (isGroup) {
-        MaterialShapes.Clover4Leaf.toShape()
+    val targetBg = if (enabled) MaterialTheme.colorScheme.secondaryContainer
+    else MaterialTheme.colorScheme.surfaceContainerHighest
+    val targetFg = if (enabled) MaterialTheme.colorScheme.onSecondaryContainer
+    else MaterialTheme.colorScheme.onSurfaceVariant
+
+    val bg = if (animateColors) {
+        animateColorAsState(
+            targetValue = targetBg,
+            animationSpec = MaterialTheme.motionScheme.fastEffectsSpec(),
+            label = "avatar_bg"
+        ).value
     } else {
-        MaterialShapes.Cookie9Sided.toShape()
+        targetBg
+    }
+    val fg = if (animateColors) {
+        animateColorAsState(
+            targetValue = targetFg,
+            animationSpec = MaterialTheme.motionScheme.fastEffectsSpec(),
+            label = "avatar_fg"
+        ).value
+    } else {
+        targetFg
     }
     TikTokAvatar(
         avatarUrl = avatarUrl,
@@ -679,10 +914,8 @@ private fun FriendMaskedAvatar(
         isGroup = isGroup,
         shape = shape,
         size = size,
-        containerColor = if (enabled) MaterialTheme.colorScheme.secondaryContainer
-        else MaterialTheme.colorScheme.surfaceContainerHighest,
-        contentColor = if (enabled) MaterialTheme.colorScheme.onSecondaryContainer
-        else MaterialTheme.colorScheme.onSurfaceVariant,
+        containerColor = bg,
+        contentColor = fg,
         context = context
     )
 }
@@ -691,18 +924,32 @@ private fun FriendMaskedAvatar(
 private fun StreakDaysBadge(
     streakDays: Int,
     litToday: Boolean,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    animateColors: Boolean = true
 ) {
     if (streakDays <= 0) return
-    val bg = if (litToday) {
-        MaterialTheme.colorScheme.tertiaryContainer
+    val targetBg = if (litToday) MaterialTheme.colorScheme.tertiaryContainer
+    else MaterialTheme.colorScheme.surfaceContainerHighest
+    val targetFg = if (litToday) MaterialTheme.colorScheme.onTertiaryContainer
+    else MaterialTheme.colorScheme.onSurfaceVariant
+
+    val bg = if (animateColors) {
+        animateColorAsState(
+            targetValue = targetBg,
+            animationSpec = MaterialTheme.motionScheme.fastEffectsSpec(),
+            label = "streak_badge_bg"
+        ).value
     } else {
-        MaterialTheme.colorScheme.surfaceContainerHighest
+        targetBg
     }
-    val fg = if (litToday) {
-        MaterialTheme.colorScheme.onTertiaryContainer
+    val fg = if (animateColors) {
+        animateColorAsState(
+            targetValue = targetFg,
+            animationSpec = MaterialTheme.motionScheme.fastEffectsSpec(),
+            label = "streak_badge_fg"
+        ).value
     } else {
-        MaterialTheme.colorScheme.onSurfaceVariant
+        targetFg
     }
 
     Surface(
@@ -739,18 +986,28 @@ private fun FriendSegmentedRow(
     index: Int,
     count: Int,
     isRunning: Boolean,
+    sentToday: Boolean,
+    litToday: Boolean,
+    avatarShape: Shape,
     context: Context,
     onToggle: (Boolean) -> Unit,
+    onSendSingle: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var menuOpen by remember(entry.id) { mutableStateOf(false) }
+    val motion = MaterialTheme.motionScheme
+    val contentAlphaState = animateFloatAsState(
+        targetValue = if (entry.isEnabled) 1f else 0.64f,
+        animationSpec = motion.fastEffectsSpec(),
+        label = "friend_row_alpha"
+    )
 
     val healthColor = when {
         entry.consecutiveFailures >= 3 -> MaterialTheme.colorScheme.error
         entry.consecutiveFailures > 0 -> MaterialTheme.colorScheme.tertiary
-        entry.streakLitToday || FormatUtils.isToday(entry.lastMessageSentMillis) -> MaterialTheme.colorScheme.primary
+        litToday -> MaterialTheme.colorScheme.primary
         entry.lastMessageSentMillis != null -> MaterialTheme.colorScheme.secondary
         else -> MaterialTheme.colorScheme.outline
     }
@@ -761,14 +1018,10 @@ private fun FriendSegmentedRow(
                 append(" • ${FormatUtils.formatDateTime(entry.lastMessageSentMillis)}")
             }
         }
-        entry.streakLitToday && !FormatUtils.isToday(entry.lastMessageSentMillis) ->
-            "Đã có chuỗi hôm nay trên TikTok"
-        entry.lastMessageSentMillis != null ->
-            "Gửi gần nhất: ${FormatUtils.formatDateTime(entry.lastMessageSentMillis)}"
+        litToday && !sentToday -> "Đã có chuỗi hôm nay trên TikTok"
+        entry.lastMessageSentMillis != null -> "Gửi gần nhất: ${FormatUtils.formatDateTime(entry.lastMessageSentMillis)}"
         else -> "Chưa gửi lần nào"
     }
-
-    val litToday = entry.streakLitToday || FormatUtils.isToday(entry.lastMessageSentMillis)
 
     SegmentedListItem(
         checked = entry.isEnabled,
@@ -795,11 +1048,15 @@ private fun FriendSegmentedRow(
                 label = entry.effectiveLabel,
                 isGroup = entry.isGroup,
                 enabled = entry.isEnabled,
+                shape = avatarShape,
                 context = context
             )
         },
         supportingContent = {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Column(
+                modifier = Modifier.graphicsLayer { alpha = contentAlphaState.value },
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
                 Text(
                     text = if (entry.isGroup) "Nhóm chat" else "@${entry.username}",
                     style = MaterialTheme.typography.bodySmall,
@@ -851,6 +1108,22 @@ private fun FriendSegmentedRow(
                         onDismissRequest = { menuOpen = false }
                     ) {
                         DropdownMenuItem(
+                            text = { Text("Gửi ngay cho mục này") },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.AutoMirrored.Rounded.Send,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            },
+                            enabled = !isRunning,
+                            onClick = {
+                                menuOpen = false
+                                onSendSingle()
+                            }
+                        )
+                        HorizontalDivider()
+                        DropdownMenuItem(
                             text = { Text("Sửa tên hiển thị") },
                             leadingIcon = { Icon(Icons.Rounded.Edit, contentDescription = null) },
                             onClick = {
@@ -879,6 +1152,7 @@ private fun FriendSegmentedRow(
         modifier = modifier
     ) {
         Row(
+            modifier = Modifier.graphicsLayer { alpha = contentAlphaState.value },
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
@@ -901,31 +1175,36 @@ private fun FriendSegmentedRow(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun ScannedChatsBottomSheet(
     scanState: ChatScanState,
     existingFriends: List<FriendConfig>,
+    friendAvatarShape: Shape,
+    groupAvatarShape: Shape,
+    context: Context,
     onDismiss: () -> Unit,
     onRescan: () -> Unit,
     onStopScan: () -> Unit,
     onConfirmSelected: (List<ScannedChat>) -> Unit
 ) {
-    val context = LocalContext.current
+    val motion = MaterialTheme.motionScheme
+    val haptic = LocalHapticFeedback.current
     val sheetState = rememberBottomSheetState(
         initialValue = SheetValue.Hidden,
         enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)
     )
     var filterQuery by remember { mutableStateOf("") }
-    // 0 = All, 1 = Has Streak, 2 = Not yet added
+    // 0 = All, 1 = Has Streak, 2 = Not yet added, 3 = Groups
     var filterMode by remember { mutableIntStateOf(0) }
     var selectedKeys by remember { mutableStateOf(emptySet<String>()) }
 
     val existingKeys = remember(existingFriends) {
-        existingFriends.map { f ->
-            if (f.isGroup) "g:${f.displayName.lowercase()}" else "u:${f.username.lowercase()}"
-        }.toSet()
+        existingFriends.map { it.stableKey }.toSet()
     }
+
+    val streakCount = remember(scanState.chats) { scanState.chats.count { it.streakDays > 0 } }
+    val groupCount = remember(scanState.chats) { scanState.chats.count { it.isGroup } }
 
     val visibleChats = remember(scanState.chats, filterQuery, filterMode, existingKeys) {
         val q = filterQuery.trim()
@@ -933,6 +1212,7 @@ private fun ScannedChatsBottomSheet(
             val matchesMode = when (filterMode) {
                 1 -> chat.streakDays > 0
                 2 -> chat.stableKey !in existingKeys
+                3 -> chat.isGroup
                 else -> true
             }
             val matchesQuery = q.isEmpty() ||
@@ -950,12 +1230,6 @@ private fun ScannedChatsBottomSheet(
         scanState.chats.filter { it.stableKey !in existingKeys }
     }
 
-    SideEffect(scanState.chats.isEmpty()) {
-        if (scanState.chats.isEmpty() && selectedKeys.isNotEmpty()) {
-            selectedKeys = emptySet()
-        }
-    }
-
     val totalSelectedCount = remember(allSelectableChats, selectedKeys) {
         allSelectableChats.count { it.stableKey in selectedKeys }
     }
@@ -970,14 +1244,18 @@ private fun ScannedChatsBottomSheet(
                 .fillMaxWidth()
                 .fillMaxHeight(0.88f)
                 .navigationBarsPadding()
+                .imePadding()
                 .padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                if (scanState.isScanning) {
+                    ContainedLoadingIndicator(modifier = Modifier.size(36.dp))
+                }
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = "Quét đoạn chat TikTok",
@@ -995,7 +1273,6 @@ private fun ScannedChatsBottomSheet(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-                Spacer(Modifier.width(10.dp))
                 if (scanState.isScanning) {
                     OutlinedButton(
                         onClick = onStopScan,
@@ -1007,7 +1284,11 @@ private fun ScannedChatsBottomSheet(
                     }
                 } else {
                     FilledTonalButton(
-                        onClick = onRescan,
+                        onClick = {
+                            selectedKeys = emptySet()
+                            filterMode = 0
+                            onRescan()
+                        },
                         shapes = ButtonDefaults.shapes()
                     ) {
                         Icon(Icons.Rounded.Refresh, null, Modifier.size(ButtonDefaults.IconSize))
@@ -1017,7 +1298,11 @@ private fun ScannedChatsBottomSheet(
                 }
             }
 
-            if (scanState.isScanning) {
+            AnimatedVisibility(
+                visible = scanState.isScanning,
+                enter = expandVertically(motion.fastSpatialSpec()) + fadeIn(motion.fastEffectsSpec()),
+                exit = shrinkVertically(motion.fastSpatialSpec()) + fadeOut(motion.fastEffectsSpec())
+            ) {
                 LinearWavyProgressIndicator(
                     color = MaterialTheme.colorScheme.primary,
                     trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
@@ -1027,84 +1312,100 @@ private fun ScannedChatsBottomSheet(
                 )
             }
 
-            scanState.error?.let { err ->
-                Surface(
-                    shape = MaterialTheme.shapes.medium,
-                    color = MaterialTheme.colorScheme.errorContainer,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier.padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+            AnimatedVisibility(
+                visible = scanState.error != null,
+                enter = expandVertically(motion.defaultSpatialSpec()) + fadeIn(motion.defaultEffectsSpec()),
+                exit = shrinkVertically(motion.defaultSpatialSpec()) + fadeOut(motion.fastEffectsSpec())
+            ) {
+                scanState.error?.let { err ->
+                    Surface(
+                        shape = MaterialTheme.shapes.medium,
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Icon(Icons.Rounded.ErrorOutline, null, tint = MaterialTheme.colorScheme.onErrorContainer)
-                        Text(
-                            text = err,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onErrorContainer
-                        )
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(Icons.Rounded.ErrorOutline, null, tint = MaterialTheme.colorScheme.onErrorContainer)
+                            Text(
+                                text = err,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                        }
                     }
                 }
             }
 
-            if (scanState.chats.isNotEmpty()) {
-                TextField(
-                    value = filterQuery,
-                    onValueChange = { filterQuery = it },
-                    placeholder = {
-                        Text(
-                            text = "Tìm tên hoặc @username...",
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    },
-                    leadingIcon = { Icon(Icons.Rounded.Search, null, Modifier.size(18.dp)) },
-                    trailingIcon = {
-                        if (filterQuery.isNotEmpty()) {
-                            IconButton(
-                                onClick = { filterQuery = "" },
-                                shapes = IconButtonDefaults.shapes()
-                            ) {
-                                Icon(Icons.Rounded.Clear, contentDescription = "Xóa từ khóa", modifier = Modifier.size(18.dp))
+            AnimatedVisibility(
+                visible = scanState.chats.isNotEmpty(),
+                enter = expandVertically(motion.defaultSpatialSpec()) + fadeIn(motion.defaultEffectsSpec()),
+                exit = shrinkVertically(motion.fastSpatialSpec()) + fadeOut(motion.fastEffectsSpec())
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextField(
+                        value = filterQuery,
+                        onValueChange = { filterQuery = it },
+                        placeholder = {
+                            Text(
+                                text = "Tìm tên hoặc @username...",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
+                        leadingIcon = { Icon(Icons.Rounded.Search, null, Modifier.size(18.dp)) },
+                        trailingIcon = {
+                            if (filterQuery.isNotEmpty()) {
+                                IconButton(
+                                    onClick = { filterQuery = "" },
+                                    shapes = IconButtonDefaults.shapes()
+                                ) {
+                                    Icon(Icons.Rounded.Clear, contentDescription = "Xóa từ khóa", modifier = Modifier.size(18.dp))
+                                }
                             }
-                        }
-                    },
-                    singleLine = true,
-                    shape = CircleShape,
-                    colors = TextFieldDefaults.colors(
-                        focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-                        unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        focusedIndicatorColor = Color.Transparent,
-                        unfocusedIndicatorColor = Color.Transparent
-                    ),
-                    modifier = Modifier.fillMaxWidth()
-                )
+                        },
+                        singleLine = true,
+                        shape = CircleShape,
+                        colors = TextFieldDefaults.colors(
+                            focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                            unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            focusedIndicatorColor = Color.Transparent,
+                            unfocusedIndicatorColor = Color.Transparent
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
 
-                val streakCount = remember(scanState.chats) { scanState.chats.count { it.streakDays > 0 } }
-                val newCount = allSelectableChats.size
+                    val newCount = allSelectableChats.size
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Row(
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .horizontalScroll(rememberScrollState())
+                        verticalArrangement = Arrangement.spacedBy(0.dp)
                     ) {
                         FilterChip(
                             selected = filterMode == 0,
                             onClick = { filterMode = 0 },
-                            label = { Text("Tất cả (${scanState.chats.size})") }
+                            label = {
+                                Text(
+                                    "Tất cả (${scanState.chats.size})",
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         )
                         if (streakCount > 0) {
                             FilterChip(
                                 selected = filterMode == 1,
                                 onClick = { filterMode = 1 },
-                                label = { Text("Có chuỗi ($streakCount)") },
+                                label = {
+                                    Text(
+                                        "Có chuỗi ($streakCount)",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
                                 leadingIcon = {
                                     Icon(
                                         Icons.Rounded.LocalFireDepartment,
@@ -1118,24 +1419,69 @@ private fun ScannedChatsBottomSheet(
                         FilterChip(
                             selected = filterMode == 2,
                             onClick = { filterMode = 2 },
-                            label = { Text("Chưa thêm ($newCount)") }
+                            label = {
+                                Text(
+                                    "Chưa thêm ($newCount)",
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         )
+                        if (groupCount > 0) {
+                            FilterChip(
+                                selected = filterMode == 3,
+                                onClick = { filterMode = 3 },
+                                label = {
+                                    Text(
+                                        "Nhóm ($groupCount)",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        Icons.Rounded.Group,
+                                        null,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                }
+                            )
+                        }
                     }
 
                     if (selectableNewChats.isNotEmpty()) {
                         val allVisibleSelected = selectableNewChats.all { it.stableKey in selectedKeys }
-                        TextButton(
-                            onClick = {
-                                val visibleKeys = selectableNewChats.map { it.stableKey }.toSet()
-                                selectedKeys = if (allVisibleSelected) {
-                                    selectedKeys - visibleKeys
-                                } else {
-                                    selectedKeys + visibleKeys
-                                }
-                            },
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Text(if (allVisibleSelected) "Bỏ chọn" else "Chọn hết")
+                            Text(
+                                text = "Có thể chọn: ${selectableNewChats.size} • Đã chọn: $totalSelectedCount",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    val visibleKeys = selectableNewChats.map { it.stableKey }.toSet()
+                                    selectedKeys = if (allVisibleSelected) {
+                                        selectedKeys - visibleKeys
+                                    } else {
+                                        selectedKeys + visibleKeys
+                                    }
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                            ) {
+                                Text(
+                                    if (allVisibleSelected) "Bỏ chọn" else "Chọn hết",
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
                 }
@@ -1153,7 +1499,8 @@ private fun ScannedChatsBottomSheet(
                                 else -> "Chưa tìm thấy cuộc trò chuyện nào"
                             },
                             style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center
                         )
                     }
                 } else {
@@ -1168,6 +1515,12 @@ private fun ScannedChatsBottomSheet(
                         ) { idx, chat ->
                             val alreadyExists = chat.stableKey in existingKeys
                             val itemShapes = ListItemDefaults.segmentedShapes(index = idx, count = visibleChats.size)
+                            val avatarShape = if (chat.isGroup) groupAvatarShape else friendAvatarShape
+                            val itemAnim = Modifier.animateItem(
+                                fadeInSpec = motion.defaultEffectsSpec(),
+                                fadeOutSpec = motion.fastEffectsSpec(),
+                                placementSpec = motion.defaultSpatialSpec()
+                            )
 
                             if (alreadyExists) {
                                 SegmentedListItem(
@@ -1181,8 +1534,10 @@ private fun ScannedChatsBottomSheet(
                                             label = chat.displayName,
                                             isGroup = chat.isGroup,
                                             enabled = false,
+                                            shape = avatarShape,
                                             context = context,
-                                            size = 42.dp
+                                            size = 42.dp,
+                                            animateColors = false
                                         )
                                     },
                                     supportingContent = {
@@ -1200,7 +1555,8 @@ private fun ScannedChatsBottomSheet(
                                             )
                                             StreakDaysBadge(
                                                 streakDays = chat.streakDays,
-                                                litToday = chat.streakLitToday
+                                                litToday = chat.streakLitToday,
+                                                animateColors = false
                                             )
                                         }
                                     },
@@ -1227,7 +1583,8 @@ private fun ScannedChatsBottomSheet(
                                                 )
                                             }
                                         }
-                                    }
+                                    },
+                                    modifier = itemAnim
                                 ) {
                                     Text(
                                         text = chat.displayName,
@@ -1240,15 +1597,18 @@ private fun ScannedChatsBottomSheet(
                                 ScannedChatSelectableRow(
                                     chat = chat,
                                     shapes = itemShapes,
+                                    avatarShape = avatarShape,
                                     context = context,
                                     isSelectedProvider = { chat.stableKey in selectedKeys },
                                     onCheckedChange = { checked ->
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         selectedKeys = if (checked) {
                                             selectedKeys + chat.stableKey
                                         } else {
                                             selectedKeys - chat.stableKey
                                         }
-                                    }
+                                    },
+                                    modifier = itemAnim
                                 )
                             }
                         }
@@ -1270,11 +1630,19 @@ private fun ScannedChatsBottomSheet(
                     .padding(bottom = 12.dp)
                     .heightIn(min = confirmHeight)
             ) {
-                Text(
-                    text = if (totalSelectedCount > 0) "Thêm $totalSelectedCount tài khoản đã chọn"
-                    else "Chọn tài khoản để thêm",
-                    style = ButtonDefaults.textStyleFor(confirmHeight)
-                )
+                AnimatedContent(
+                    targetState = totalSelectedCount,
+                    transitionSpec = {
+                        fadeIn(motion.fastEffectsSpec()) togetherWith fadeOut(motion.fastEffectsSpec())
+                    },
+                    label = "scan_confirm_count"
+                ) { count ->
+                    Text(
+                        text = if (count > 0) "Thêm $count tài khoản đã chọn"
+                        else "Chọn tài khoản để thêm",
+                        style = ButtonDefaults.textStyleFor(confirmHeight)
+                    )
+                }
             }
         }
     }
@@ -1284,9 +1652,11 @@ private fun ScannedChatsBottomSheet(
 private fun ScannedChatSelectableRow(
     chat: ScannedChat,
     shapes: androidx.compose.material3.ListItemShapes,
+    avatarShape: Shape,
     context: Context,
     isSelectedProvider: () -> Boolean,
-    onCheckedChange: (Boolean) -> Unit
+    onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val isSelected = isSelectedProvider()
     SegmentedListItem(
@@ -1306,8 +1676,10 @@ private fun ScannedChatSelectableRow(
                 label = chat.displayName,
                 isGroup = chat.isGroup,
                 enabled = true,
+                shape = avatarShape,
                 context = context,
-                size = 42.dp
+                size = 42.dp,
+                animateColors = false
             )
         },
         supportingContent = {
@@ -1324,7 +1696,8 @@ private fun ScannedChatSelectableRow(
                 )
                 StreakDaysBadge(
                     streakDays = chat.streakDays,
-                    litToday = chat.streakLitToday
+                    litToday = chat.streakLitToday,
+                    animateColors = false
                 )
             }
         },
@@ -1333,7 +1706,8 @@ private fun ScannedChatSelectableRow(
                 checked = isSelected,
                 onCheckedChange = null
             )
-        }
+        },
+        modifier = modifier
     ) {
         Text(
             text = chat.displayName,

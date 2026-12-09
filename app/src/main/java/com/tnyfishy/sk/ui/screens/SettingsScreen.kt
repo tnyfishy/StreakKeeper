@@ -1,11 +1,15 @@
 package com.tnyfishy.sk.ui.screens
 
 import android.os.Build
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,7 +24,10 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.Login
@@ -28,10 +35,13 @@ import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.AccessTime
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Remove
+import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.RocketLaunch
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -41,6 +51,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialShapes
@@ -51,10 +62,12 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TimeInput
 import androidx.compose.material3.TimePicker
 import androidx.compose.material3.ToggleButton
 import androidx.compose.material3.TopAppBarDefaults
@@ -62,25 +75,36 @@ import androidx.compose.material3.rememberSliderState
 import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.tnyfishy.sk.BuildConfig
 import com.tnyfishy.sk.data.AppSettingsSnapshot
 import com.tnyfishy.sk.data.ChatPriority
 import com.tnyfishy.sk.service.StreakScheduler
 import com.tnyfishy.sk.ui.FormatUtils
 import com.tnyfishy.sk.ui.components.TikTokAvatar
+import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
 private data class SwitchSettingSpec(
@@ -111,40 +135,102 @@ fun SettingsScreen(
     onOpenHyperOsBattery: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var displayNameDraft by remember(snapshot.displayName) { mutableStateOf(snapshot.displayName) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val syncedName = snapshot.customDisplayName.ifBlank { snapshot.tikTokNickname }
+    var displayNameDraft by remember { mutableStateOf(syncedName) }
+    var lastCommittedDraft by remember { mutableStateOf(syncedName) }
+    var lastExternalSynced by remember { mutableStateOf(syncedName) }
+    var isNameFieldFocused by remember { mutableStateOf(false) }
+    val latestDraft = rememberUpdatedState(displayNameDraft)
+    val latestTikTokNick = rememberUpdatedState(snapshot.tikTokNickname)
+    val latestOnDisplayNameChanged = rememberUpdatedState(onDisplayNameChanged)
+
+    // Sync external TikTok nickname/custom updates ONLY when external state changed AND draft isn't dirty while focused
+    LaunchedEffect(syncedName) {
+        if (syncedName != lastExternalSynced) {
+            lastExternalSynced = syncedName
+            val isDirtyWhileFocused = isNameFieldFocused && displayNameDraft != lastCommittedDraft
+            if (!isDirtyWhileFocused) {
+                lastCommittedDraft = syncedName
+                if (displayNameDraft != syncedName) {
+                    displayNameDraft = syncedName
+                }
+            }
+        }
+    }
+
+    fun flushDisplayNameNow(value: String = latestDraft.value) {
+        if (value != lastCommittedDraft) {
+            lastCommittedDraft = value
+            lastExternalSynced = value.trim().ifBlank { latestTikTokNick.value }
+            latestOnDisplayNameChanged.value(value)
+        }
+    }
+
+    LaunchedEffect(displayNameDraft) {
+        if (displayNameDraft != lastCommittedDraft) {
+            delay(350L)
+            flushDisplayNameNow(displayNameDraft)
+        }
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                flushDisplayNameNow()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            flushDisplayNameNow()
+        }
+    }
+
     var showTimePicker by remember { mutableStateOf(false) }
     var showLogoutConfirm by remember { mutableStateOf(false) }
 
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val motion = MaterialTheme.motionScheme
+    val haptic = LocalHapticFeedback.current
     val supportsDynamicColor = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+    val itemWidthModifier = Modifier
+        .widthIn(max = 720.dp)
+        .fillMaxWidth()
 
-    val behaviorItems = listOf(
-        SwitchSettingSpec(
-            title = "Bỏ qua nếu hôm nay đã có chuỗi",
-            subtitle = "Tự kiểm tra trên TikTok và không gửi thừa khi chuỗi hôm nay đã sáng",
-            checked = snapshot.skipIfStreakLitToday,
-            onCheckedChange = onSkipIfStreakLitTodayToggled
-        ),
-        SwitchSettingSpec(
-            title = "Tin nhắn ngẫu nhiên (50 mẫu)",
-            subtitle = "Xáo trộn tự nhiên các câu ngắn giữ streak để tránh gửi trùng lặp",
-            checked = snapshot.randomizeMessages,
-            onCheckedChange = onRandomizeMessagesToggled
-        ),
-        SwitchSettingSpec(
-            title = "Bỏ qua nick không tìm thấy",
-            subtitle = "Tiếp tục gửi người khác nếu 1 nick lỗi; tự tắt sau 3 lần không thấy",
-            checked = snapshot.skipUnreachableUsers,
-            onCheckedChange = onSkipUnreachableToggled
-        ),
-        SwitchSettingSpec(
-            title = "Gửi sớm khi pin yếu",
-            subtitle = "Tự gửi trước nếu hệ thống báo pin yếu và hôm nay chưa gửi (tối đa 1 lần/ngày)",
-            checked = snapshot.sendOnBatteryLow,
-            onCheckedChange = onSendOnBatteryLowToggled
+    val behaviorItems = remember(
+        snapshot.skipIfStreakLitToday,
+        snapshot.randomizeMessages,
+        snapshot.skipUnreachableUsers,
+        snapshot.sendOnBatteryLow
+    ) {
+        listOf(
+            SwitchSettingSpec(
+                title = "Bỏ qua nếu hôm nay đã có chuỗi",
+                subtitle = "Tự kiểm tra trên TikTok và không gửi thừa khi chuỗi hôm nay đã sáng",
+                checked = snapshot.skipIfStreakLitToday,
+                onCheckedChange = onSkipIfStreakLitTodayToggled
+            ),
+            SwitchSettingSpec(
+                title = "Tin nhắn ngẫu nhiên (50 mẫu)",
+                subtitle = "Xáo trộn tự nhiên các câu ngắn giữ streak để tránh gửi trùng lặp",
+                checked = snapshot.randomizeMessages,
+                onCheckedChange = onRandomizeMessagesToggled
+            ),
+            SwitchSettingSpec(
+                title = "Bỏ qua nick không tìm thấy",
+                subtitle = "Tiếp tục gửi người khác nếu 1 nick lỗi; tự tắt sau 3 lần không thấy",
+                checked = snapshot.skipUnreachableUsers,
+                onCheckedChange = onSkipUnreachableToggled
+            ),
+            SwitchSettingSpec(
+                title = "Gửi sớm khi pin yếu",
+                subtitle = "Tự gửi trước nếu hệ thống báo pin yếu và hôm nay chưa gửi (tối đa 1 lần/ngày)",
+                checked = snapshot.sendOnBatteryLow,
+                onCheckedChange = onSendOnBatteryLowToggled
+            )
         )
-    )
+    }
 
     Scaffold(
         modifier = modifier
@@ -174,6 +260,7 @@ fun SettingsScreen(
                 .fillMaxSize()
                 .consumeWindowInsets(innerPadding)
                 .imePadding(),
+            horizontalAlignment = Alignment.CenterHorizontally,
             contentPadding = PaddingValues(
                 start = 16.dp,
                 end = 16.dp,
@@ -187,7 +274,7 @@ fun SettingsScreen(
                 Surface(
                     shape = MaterialTheme.shapes.extraLarge,
                     color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = itemWidthModifier
                 ) {
                     Column(
                         modifier = Modifier.padding(16.dp),
@@ -222,37 +309,110 @@ fun SettingsScreen(
 
                         OutlinedTextField(
                             value = displayNameDraft,
-                            onValueChange = {
-                                displayNameDraft = it
-                                onDisplayNameChanged(it)
+                            onValueChange = { displayNameDraft = it },
+                            label = { Text("Tên hiển thị") },
+                            placeholder = {
+                                Text(
+                                    if (snapshot.tikTokNickname.isNotBlank()) {
+                                        "Mặc định từ TikTok: ${snapshot.tikTokNickname}"
+                                    } else {
+                                        "Tự lấy từ TikTok khi đăng nhập"
+                                    }
+                                )
                             },
-                            label = { Text("Tên hiển thị (tự lấy từ TikTok khi đăng nhập)") },
+                            trailingIcon = if (snapshot.customDisplayName.isNotBlank() && snapshot.tikTokNickname.isNotBlank()) {
+                                {
+                                    IconButton(
+                                        onClick = {
+                                            displayNameDraft = snapshot.tikTokNickname
+                                            lastCommittedDraft = snapshot.tikTokNickname
+                                            lastExternalSynced = snapshot.tikTokNickname
+                                            onDisplayNameChanged("")
+                                        },
+                                        shapes = IconButtonDefaults.shapes()
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.RestartAlt,
+                                            contentDescription = "Khôi phục tên từ TikTok"
+                                        )
+                                    }
+                                }
+                            } else null,
                             singleLine = true,
                             shape = MaterialTheme.shapes.medium,
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onFocusChanged { focusState ->
+                                    val wasFocused = isNameFieldFocused
+                                    isNameFieldFocused = focusState.isFocused
+                                    if (wasFocused && !focusState.isFocused) {
+                                        flushDisplayNameNow()
+                                        if (displayNameDraft.isBlank() && snapshot.tikTokNickname.isNotBlank()) {
+                                            displayNameDraft = snapshot.tikTokNickname
+                                            lastCommittedDraft = snapshot.tikTokNickname
+                                        }
+                                    }
+                                }
                         )
 
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Button(
-                                onClick = onOpenLogin,
-                                shapes = ButtonDefaults.shapes(),
-                                modifier = Modifier.weight(1f)
+                        val stackAccountActions = snapshot.isSessionValid && LocalDensity.current.fontScale >= 1.5f
+                        if (stackAccountActions) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Icon(Icons.AutoMirrored.Rounded.Login, contentDescription = null, modifier = Modifier.size(ButtonDefaults.IconSize))
-                                Spacer(Modifier.size(ButtonDefaults.IconSpacing))
-                                Text(if (snapshot.isSessionValid) "Mở WebView" else "Đăng nhập TikTok")
-                            }
-                            if (snapshot.isSessionValid) {
+                                Button(
+                                    onClick = {
+                                        flushDisplayNameNow()
+                                        onOpenLogin()
+                                    },
+                                    shapes = ButtonDefaults.shapes(),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Icon(Icons.AutoMirrored.Rounded.Login, contentDescription = null, modifier = Modifier.size(ButtonDefaults.IconSize))
+                                    Spacer(Modifier.size(ButtonDefaults.IconSpacing))
+                                    Text("Mở WebView", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
                                 OutlinedButton(
                                     onClick = { showLogoutConfirm = true },
-                                    shapes = ButtonDefaults.shapes()
+                                    shapes = ButtonDefaults.shapes(),
+                                    modifier = Modifier.fillMaxWidth()
                                 ) {
                                     Icon(Icons.AutoMirrored.Rounded.Logout, contentDescription = null, modifier = Modifier.size(ButtonDefaults.IconSize))
                                     Spacer(Modifier.size(ButtonDefaults.IconSpacing))
-                                    Text("Đăng xuất")
+                                    Text("Đăng xuất", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        } else {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Button(
+                                    onClick = {
+                                        flushDisplayNameNow()
+                                        onOpenLogin()
+                                    },
+                                    shapes = ButtonDefaults.shapes(),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(Icons.AutoMirrored.Rounded.Login, contentDescription = null, modifier = Modifier.size(ButtonDefaults.IconSize))
+                                    Spacer(Modifier.size(ButtonDefaults.IconSpacing))
+                                    Text(
+                                        if (snapshot.isSessionValid) "Mở WebView" else "Đăng nhập TikTok",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                if (snapshot.isSessionValid) {
+                                    OutlinedButton(
+                                        onClick = { showLogoutConfirm = true },
+                                        shapes = ButtonDefaults.shapes()
+                                    ) {
+                                        Icon(Icons.AutoMirrored.Rounded.Logout, contentDescription = null, modifier = Modifier.size(ButtonDefaults.IconSize))
+                                        Spacer(Modifier.size(ButtonDefaults.IconSpacing))
+                                        Text("Đăng xuất", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
                                 }
                             }
                         }
@@ -260,14 +420,20 @@ fun SettingsScreen(
                 }
             }
 
-            // 2. Automatic Schedule (SegmentedListItem + Spring reveal + State-based Slider)
+            // 2. Automatic Schedule (SegmentedListItem + Spring reveal + Smooth State-based Slider)
             item(key = "schedule", contentType = "schedule") {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(
+                    modifier = itemWidthModifier,
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
                     SettingsSectionTitle("Lịch tự động")
 
                     SegmentedListItem(
                         checked = snapshot.isScheduled,
-                        onCheckedChange = onScheduleToggled,
+                        onCheckedChange = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onScheduleToggled(it)
+                        },
                         shapes = ListItemDefaults.segmentedShapes(index = 0, count = 1),
                         colors = switchSegmentedColors(),
                         supportingContent = {
@@ -295,8 +461,14 @@ fun SettingsScreen(
                             ) {
                                 ToggleButton(
                                     checked = !snapshot.useFixedTime,
-                                    onCheckedChange = { if (it) onUseFixedTimeToggled(false) },
+                                    onCheckedChange = {
+                                        if (it && snapshot.useFixedTime) {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            onUseFixedTimeToggled(false)
+                                        }
+                                    },
                                     shapes = ButtonGroupDefaults.connectedLeadingButtonShapes(),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                                     modifier = Modifier
                                         .weight(1f)
                                         .semantics { role = Role.RadioButton }
@@ -305,8 +477,14 @@ fun SettingsScreen(
                                 }
                                 ToggleButton(
                                     checked = snapshot.useFixedTime,
-                                    onCheckedChange = { if (it) onUseFixedTimeToggled(true) },
+                                    onCheckedChange = {
+                                        if (it && !snapshot.useFixedTime) {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            onUseFixedTimeToggled(true)
+                                        }
+                                    },
                                     shapes = ButtonGroupDefaults.connectedTrailingButtonShapes(),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                                     modifier = Modifier
                                         .weight(1f)
                                         .semantics { role = Role.RadioButton }
@@ -315,60 +493,74 @@ fun SettingsScreen(
                                 }
                             }
 
-                            if (snapshot.useFixedTime) {
-                                SegmentedListItem(
-                                    onClick = { showTimePicker = true },
-                                    shapes = ListItemDefaults.segmentedShapes(index = 0, count = 1),
-                                    colors = ListItemDefaults.segmentedColors(
-                                        containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-                                    ),
-                                    leadingContent = {
-                                        Icon(
-                                            Icons.Rounded.AccessTime,
-                                            contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.primary
-                                        )
-                                    },
-                                    supportingContent = { Text("Chạm để chọn lại khung giờ hàng ngày") },
-                                    trailingContent = {
+                            AnimatedContent(
+                                targetState = snapshot.useFixedTime,
+                                transitionSpec = {
+                                    fadeIn(motion.defaultEffectsSpec()) togetherWith fadeOut(motion.fastEffectsSpec())
+                                },
+                                label = "schedule_mode_panel"
+                            ) { useFixed ->
+                                if (useFixed) {
+                                    SegmentedListItem(
+                                        onClick = { showTimePicker = true },
+                                        shapes = ListItemDefaults.segmentedShapes(index = 0, count = 1),
+                                        colors = ListItemDefaults.segmentedColors(
+                                            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+                                        ),
+                                        leadingContent = {
+                                            Icon(
+                                                Icons.Rounded.AccessTime,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.primary
+                                            )
+                                        },
+                                        supportingContent = { Text("Chạm để chọn lại khung giờ hàng ngày") },
+                                        trailingContent = {
+                                            Text(
+                                                text = FormatUtils.formatHourMinute(
+                                                    snapshot.fixedTimeHour,
+                                                    snapshot.fixedTimeMinute
+                                                ),
+                                                style = MaterialTheme.typography.headlineSmallEmphasized.copy(
+                                                    fontFeatureSettings = "tnum"
+                                                ),
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                        }
+                                    ) {
                                         Text(
-                                            text = FormatUtils.formatHourMinute(
-                                                snapshot.fixedTimeHour,
-                                                snapshot.fixedTimeMinute
-                                            ),
-                                            style = MaterialTheme.typography.headlineSmallEmphasized.copy(
-                                                fontFeatureSettings = "tnum"
-                                            ),
-                                            color = MaterialTheme.colorScheme.primary
+                                            "Giờ chạy hàng ngày",
+                                            style = MaterialTheme.typography.titleSmallEmphasized
                                         )
                                     }
-                                ) {
-                                    Text(
-                                        "Giờ chạy hàng ngày",
-                                        style = MaterialTheme.typography.titleSmallEmphasized
+                                } else {
+                                    IntervalSliderPanel(
+                                        intervalHours = snapshot.intervalHours,
+                                        onIntervalHoursChanged = onIntervalHoursChanged
                                     )
                                 }
-                            } else {
-                                IntervalSliderPanel(
-                                    intervalHours = snapshot.intervalHours,
-                                    onIntervalHoursChanged = onIntervalHoursChanged
-                                )
                             }
                         }
                     }
                 }
             }
 
-            // 3. Automation Behavior — Genuine SegmentedListItem Group (Zero Cards / Zero Dividers)
+            // 3. Automation Behavior — Genuine SegmentedListItem Group
             item(key = "behavior", contentType = "behavior") {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(
+                    modifier = itemWidthModifier,
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
                     SettingsSectionTitle("Hành vi gửi & Độ bền")
 
                     Column(verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap)) {
                         behaviorItems.forEachIndexed { index, spec ->
                             SegmentedListItem(
                                 checked = spec.checked,
-                                onCheckedChange = spec.onCheckedChange,
+                                onCheckedChange = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    spec.onCheckedChange(it)
+                                },
                                 shapes = ListItemDefaults.segmentedShapes(index = index, count = behaviorItems.size),
                                 colors = switchSegmentedColors(),
                                 supportingContent = { Text(spec.subtitle) },
@@ -392,8 +584,14 @@ fun SettingsScreen(
                     ) {
                         ToggleButton(
                             checked = snapshot.chatPriority == ChatPriority.MIXED,
-                            onCheckedChange = { if (it) onChatPriorityChanged(ChatPriority.MIXED) },
+                            onCheckedChange = {
+                                if (it) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onChatPriorityChanged(ChatPriority.MIXED)
+                                }
+                            },
                             shapes = ButtonGroupDefaults.connectedLeadingButtonShapes(),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                             modifier = Modifier
                                 .weight(1f)
                                 .semantics { role = Role.RadioButton }
@@ -402,8 +600,14 @@ fun SettingsScreen(
                         }
                         ToggleButton(
                             checked = snapshot.chatPriority == ChatPriority.FRIENDS_FIRST,
-                            onCheckedChange = { if (it) onChatPriorityChanged(ChatPriority.FRIENDS_FIRST) },
+                            onCheckedChange = {
+                                if (it) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onChatPriorityChanged(ChatPriority.FRIENDS_FIRST)
+                                }
+                            },
                             shapes = ButtonGroupDefaults.connectedMiddleButtonShapes(),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                             modifier = Modifier
                                 .weight(1f)
                                 .semantics { role = Role.RadioButton }
@@ -412,8 +616,14 @@ fun SettingsScreen(
                         }
                         ToggleButton(
                             checked = snapshot.chatPriority == ChatPriority.GROUPS_FIRST,
-                            onCheckedChange = { if (it) onChatPriorityChanged(ChatPriority.GROUPS_FIRST) },
+                            onCheckedChange = {
+                                if (it) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onChatPriorityChanged(ChatPriority.GROUPS_FIRST)
+                                }
+                            },
                             shapes = ButtonGroupDefaults.connectedTrailingButtonShapes(),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                             modifier = Modifier
                                 .weight(1f)
                                 .semantics { role = Role.RadioButton }
@@ -426,11 +636,17 @@ fun SettingsScreen(
 
             // 4. Appearance & Dynamic Color Toggle
             item(key = "appearance", contentType = "appearance") {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(
+                    modifier = itemWidthModifier,
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
                     SettingsSectionTitle("Giao diện")
                     SegmentedListItem(
                         checked = snapshot.useDynamicColor && supportsDynamicColor,
-                        onCheckedChange = onDynamicColorToggled,
+                        onCheckedChange = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onDynamicColorToggled(it)
+                        },
                         enabled = supportsDynamicColor,
                         shapes = ListItemDefaults.segmentedShapes(index = 0, count = 1),
                         colors = switchSegmentedColors(),
@@ -468,7 +684,10 @@ fun SettingsScreen(
             // 5. Xiaomi / HyperOS Background Resilience Section
             if (StreakScheduler.isXiaomiOrHyperOs()) {
                 item(key = "hyperos_resilience", contentType = "hyperos") {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Column(
+                        modifier = itemWidthModifier,
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
                         SettingsSectionTitle("Chống tắt ngầm HyperOS / Xiaomi")
                         Column(verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap)) {
                             SegmentedListItem(
@@ -520,12 +739,12 @@ fun SettingsScreen(
                 }
             }
 
-            // 6. Privacy & About Footer
+            // 6. Privacy & About Footer (Note: "Quyền hệ thống" stays intentionally hidden per user preference)
             item(key = "about", contentType = "about") {
                 Surface(
                     shape = MaterialTheme.shapes.large,
                     color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = itemWidthModifier
                 ) {
                     Row(
                         modifier = Modifier.padding(16.dp),
@@ -560,15 +779,42 @@ fun SettingsScreen(
             initialMinute = snapshot.fixedTimeMinute,
             is24Hour = true
         )
+        var useKeyboardInput by remember { mutableStateOf(false) }
         AlertDialog(
             onDismissRequest = { showTimePicker = false },
-            title = { Text("Chọn giờ chạy mỗi ngày") },
+            title = {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        "Chọn giờ chạy mỗi ngày",
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(
+                        onClick = { useKeyboardInput = !useKeyboardInput },
+                        shapes = IconButtonDefaults.shapes()
+                    ) {
+                        Icon(
+                            imageVector = if (useKeyboardInput) Icons.Rounded.Schedule else Icons.Rounded.Keyboard,
+                            contentDescription = if (useKeyboardInput) "Chuyển sang đồng hồ" else "Chuyển sang nhập số"
+                        )
+                    }
+                }
+            },
             text = {
                 Box(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
                     contentAlignment = Alignment.Center
                 ) {
-                    TimePicker(state = pickerState)
+                    if (useKeyboardInput) {
+                        TimeInput(state = pickerState)
+                    } else {
+                        TimePicker(state = pickerState)
+                    }
                 }
             },
             confirmButton = {
@@ -647,11 +893,12 @@ private fun SettingsProfileAvatar(
     avatarUrl: String,
     displayName: String
 ) {
+    val shape = MaterialShapes.SoftBurst.toShape()
     TikTokAvatar(
         avatarUrl = avatarUrl,
         fallbackLabel = displayName,
         isGroup = false,
-        shape = MaterialShapes.SoftBurst.toShape(),
+        shape = shape,
         size = 56.dp,
         containerColor = MaterialTheme.colorScheme.primaryContainer,
         contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
@@ -672,12 +919,18 @@ private fun IntervalSliderPanel(
     intervalHours: Int,
     onIntervalHoursChanged: (Int) -> Unit
 ) {
+    val motion = MaterialTheme.motionScheme
+    val haptic = LocalHapticFeedback.current
+    var displayHours by remember { mutableIntStateOf(intervalHours) }
     val sliderState = rememberSliderState(
         value = intervalHours.toFloat(),
         steps = 21,
         trackRange = 1f..23f
     )
-    SideEffect(intervalHours) {
+
+    // Sync slider only when intervalHours changes externally (e.g. stepper buttons)
+    LaunchedEffect(intervalHours) {
+        displayHours = intervalHours
         if (sliderState.value.roundToInt() != intervalHours) {
             sliderState.value = intervalHours.toFloat()
         }
@@ -698,13 +951,22 @@ private fun IntervalSliderPanel(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        "Mỗi $intervalHours giờ",
-                        style = MaterialTheme.typography.titleMediumEmphasized.copy(
-                            fontFeatureSettings = "tnum"
-                        ),
-                        color = MaterialTheme.colorScheme.primary
-                    )
+                    AnimatedContent(
+                        targetState = displayHours,
+                        transitionSpec = {
+                            (slideInVertically(motion.fastSpatialSpec()) { it / 3 } + fadeIn(motion.fastEffectsSpec())) togetherWith
+                                (slideOutVertically(motion.fastSpatialSpec()) { -it / 3 } + fadeOut(motion.fastEffectsSpec()))
+                        },
+                        label = "interval_hours_text"
+                    ) { hrs ->
+                        Text(
+                            "Mỗi $hrs giờ",
+                            style = MaterialTheme.typography.titleMediumEmphasized.copy(
+                                fontFeatureSettings = "tnum"
+                            ),
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
                     Text(
                         "Khuyến nghị 23 giờ để giữ chuỗi an toàn",
                         style = MaterialTheme.typography.bodySmall,
@@ -713,15 +975,27 @@ private fun IntervalSliderPanel(
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     FilledTonalIconButton(
-                        onClick = { onIntervalHoursChanged((intervalHours - 1).coerceAtLeast(1)) },
-                        enabled = intervalHours > 1,
+                        onClick = {
+                            val next = (displayHours - 1).coerceAtLeast(1)
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            displayHours = next
+                            sliderState.value = next.toFloat()
+                            onIntervalHoursChanged(next)
+                        },
+                        enabled = displayHours > 1,
                         shapes = IconButtonDefaults.shapes()
                     ) {
                         Icon(Icons.Rounded.Remove, contentDescription = "Giảm 1 giờ")
                     }
                     FilledTonalIconButton(
-                        onClick = { onIntervalHoursChanged((intervalHours + 1).coerceAtMost(23)) },
-                        enabled = intervalHours < 23,
+                        onClick = {
+                            val next = (displayHours + 1).coerceAtMost(23)
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            displayHours = next
+                            sliderState.value = next.toFloat()
+                            onIntervalHoursChanged(next)
+                        },
+                        enabled = displayHours < 23,
                         shapes = IconButtonDefaults.shapes()
                     ) {
                         Icon(Icons.Rounded.Add, contentDescription = "Tăng 1 giờ")
@@ -729,11 +1003,29 @@ private fun IntervalSliderPanel(
                 }
             }
 
+            // Fluid drag with clean tickless M3E track & zero AlarmManager/SharedPreferences IPC until finger lifts!
             Slider(
                 state = sliderState,
+                track = { state ->
+                    SliderDefaults.Track(
+                        sliderState = state,
+                        drawTick = { _, _ -> }
+                    )
+                },
                 onValueChange = { next ->
                     sliderState.value = next
-                    onIntervalHoursChanged(next.roundToInt().coerceIn(1, 23))
+                    val rounded = next.roundToInt().coerceIn(1, 23)
+                    if (rounded != displayHours) {
+                        displayHours = rounded
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    }
+                },
+                onValueChangeFinished = {
+                    val finalHours = sliderState.value.roundToInt().coerceIn(1, 23)
+                    displayHours = finalHours
+                    if (finalHours != intervalHours) {
+                        onIntervalHoursChanged(finalHours)
+                    }
                 }
             )
         }

@@ -1,6 +1,7 @@
 package com.tnyfishy.sk.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -9,16 +10,18 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
@@ -26,7 +29,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Error
-import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.IosShare
@@ -53,6 +55,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.WavyProgressIndicatorDefaults
 import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -60,11 +63,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import com.tnyfishy.sk.data.StreakRunResult
 import com.tnyfishy.sk.ui.FormatUtils
@@ -80,11 +86,20 @@ fun HistoryScreen(
 ) {
     var showClearConfirm by remember { mutableStateOf(false) }
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+    val motion = MaterialTheme.motionScheme
 
     val totalMessages = remember(history) { history.sumOf { it.friendResults.size } }
     val successMessages = remember(history) { history.sumOf { r -> r.friendResults.count { it.success } } }
     val rate = if (totalMessages > 0) successMessages.toFloat() / totalMessages.toFloat() else 0f
+    val smoothRateState = animateFloatAsState(
+        targetValue = rate,
+        animationSpec = motion.slowSpatialSpec(),
+        label = "history_success_rate"
+    )
     val lastDuration = history.firstOrNull()?.durationMillis
+    val itemWidthModifier = Modifier
+        .widthIn(max = 720.dp)
+        .fillMaxWidth()
 
     Scaffold(
         modifier = modifier
@@ -114,6 +129,7 @@ fun HistoryScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .consumeWindowInsets(innerPadding),
+            horizontalAlignment = Alignment.CenterHorizontally,
             contentPadding = PaddingValues(
                 start = 16.dp,
                 end = 16.dp,
@@ -124,52 +140,63 @@ fun HistoryScreen(
         ) {
             // Hero Success Rate Surface
             item(key = "stats_ring", contentType = "stats_ring") {
-                Surface(
-                    shape = MaterialTheme.shapes.extraLargeIncreased,
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 12.dp)
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(20.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(20.dp)
+                val density = LocalDensity.current
+                val stackForLargeText = density.fontScale >= 1.5f
+                val ringSize = if (stackForLargeText) 124.dp else 108.dp
+                val ringInnerDensity = remember(density) {
+                    Density(
+                        density = density.density,
+                        fontScale = density.fontScale.coerceAtMost(1.35f)
+                    )
+                }
+
+                val ringContent: @Composable () -> Unit = {
+                    Box(
+                        modifier = Modifier.size(ringSize),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Box(
-                            modifier = Modifier.size(108.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            CircularWavyProgressIndicator(
-                                progress = { rate },
-                                color = MaterialTheme.colorScheme.primary,
-                                trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-                                amplitude = { p ->
-                                    if (totalMessages > 0 && p < 1f) {
-                                        WavyProgressIndicatorDefaults.indicatorAmplitude(p)
-                                    } else 0f
-                                },
-                                modifier = Modifier.size(108.dp)
-                            )
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        CircularWavyProgressIndicator(
+                            progress = { smoothRateState.value.coerceIn(0f, 1f) },
+                            color = MaterialTheme.colorScheme.primary,
+                            trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                            amplitude = { p ->
+                                if (totalMessages > 0 && p > 0f && p < 1f) {
+                                    WavyProgressIndicatorDefaults.indicatorAmplitude(p)
+                                } else 0f
+                            },
+                            modifier = Modifier.size(ringSize)
+                        )
+                        CompositionLocalProvider(LocalDensity provides ringInnerDensity) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 12.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
                                 Text(
                                     text = if (totalMessages > 0) "${(rate * 100).toInt()}%" else "—",
                                     style = MaterialTheme.typography.headlineSmallEmphasized.copy(
                                         fontFeatureSettings = "tnum"
-                                    )
+                                    ),
+                                    textAlign = TextAlign.Center,
+                                    maxLines = 1
                                 )
                                 Text(
                                     text = "thành công",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    textAlign = TextAlign.Center,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
+                    }
+                }
 
+                val summaryContent: @Composable (Modifier, TextAlign, Alignment.Horizontal) -> Unit =
+                    { colMod, align, horiz ->
                         Column(
-                            modifier = Modifier.weight(1f),
+                            modifier = colMod,
+                            horizontalAlignment = horiz,
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Text(
@@ -182,20 +209,53 @@ fun HistoryScreen(
                                 },
                                 style = MaterialTheme.typography.titleMediumEmphasized.copy(
                                     fontFeatureSettings = "tnum"
-                                )
+                                ),
+                                textAlign = align
                             )
                             Text(
                                 text = "Tự động lưu 50 phiên gửi gần nhất trên thiết bị",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = align
                             )
                             Text(
                                 text = "Thời lượng lần cuối: ${FormatUtils.formatDuration(lastDuration)}",
                                 style = MaterialTheme.typography.labelLargeEmphasized.copy(
                                     fontFeatureSettings = "tnum"
                                 ),
-                                color = MaterialTheme.colorScheme.primary
+                                color = MaterialTheme.colorScheme.primary,
+                                textAlign = align
                             )
+                        }
+                    }
+
+                Surface(
+                    shape = MaterialTheme.shapes.extraLargeIncreased,
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    modifier = itemWidthModifier
+                        .padding(bottom = 12.dp)
+                ) {
+                    if (stackForLargeText) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(20.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(16.dp)
+                        ) {
+                            ringContent()
+                            summaryContent(Modifier.fillMaxWidth(), TextAlign.Center, Alignment.CenterHorizontally)
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(20.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(20.dp)
+                        ) {
+                            ringContent()
+                            summaryContent(Modifier.weight(1f), TextAlign.Start, Alignment.Start)
                         }
                     }
                 }
@@ -203,31 +263,65 @@ fun HistoryScreen(
 
             // Export Logs & Clear History Actions
             item(key = "actions", contentType = "actions") {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 14.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    FilledTonalButton(
-                        onClick = onExportLogs,
-                        enabled = hasLogs,
-                        shapes = ButtonDefaults.shapes(),
-                        modifier = Modifier.weight(1f)
+                val stackActions = LocalDensity.current.fontScale >= 1.5f
+                if (stackActions) {
+                    Column(
+                        modifier = itemWidthModifier
+                            .padding(bottom = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Icon(Icons.Rounded.IosShare, contentDescription = null, modifier = Modifier.size(ButtonDefaults.IconSize))
-                        Spacer(Modifier.size(ButtonDefaults.IconSpacing))
-                        Text("Xuất log")
+                        FilledTonalButton(
+                            onClick = onExportLogs,
+                            enabled = hasLogs,
+                            shapes = ButtonDefaults.shapes(),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Rounded.IosShare, contentDescription = null, modifier = Modifier.size(ButtonDefaults.IconSize))
+                            Spacer(Modifier.size(ButtonDefaults.IconSpacing))
+                            Text("Xuất log", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        OutlinedButton(
+                            onClick = { showClearConfirm = true },
+                            enabled = history.isNotEmpty() || hasLogs,
+                            shapes = ButtonDefaults.shapes(),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Rounded.DeleteOutline, contentDescription = null, modifier = Modifier.size(ButtonDefaults.IconSize))
+                            Spacer(Modifier.size(ButtonDefaults.IconSpacing))
+                            Text("Xóa lịch sử", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
                     }
-                    OutlinedButton(
-                        onClick = { showClearConfirm = true },
-                        enabled = history.isNotEmpty() || hasLogs,
-                        shapes = ButtonDefaults.shapes(),
-                        modifier = Modifier.weight(1f)
+                } else {
+                    Row(
+                        modifier = itemWidthModifier
+                            .padding(bottom = 14.dp)
+                            .height(IntrinsicSize.Max),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Icon(Icons.Rounded.DeleteOutline, contentDescription = null, modifier = Modifier.size(ButtonDefaults.IconSize))
-                        Spacer(Modifier.size(ButtonDefaults.IconSpacing))
-                        Text("Xóa lịch sử")
+                        FilledTonalButton(
+                            onClick = onExportLogs,
+                            enabled = hasLogs,
+                            shapes = ButtonDefaults.shapes(),
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                        ) {
+                            Icon(Icons.Rounded.IosShare, contentDescription = null, modifier = Modifier.size(ButtonDefaults.IconSize))
+                            Spacer(Modifier.size(ButtonDefaults.IconSpacing))
+                            Text("Xuất log", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        OutlinedButton(
+                            onClick = { showClearConfirm = true },
+                            enabled = history.isNotEmpty() || hasLogs,
+                            shapes = ButtonDefaults.shapes(),
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                        ) {
+                            Icon(Icons.Rounded.DeleteOutline, contentDescription = null, modifier = Modifier.size(ButtonDefaults.IconSize))
+                            Spacer(Modifier.size(ButtonDefaults.IconSpacing))
+                            Text("Xóa lịch sử", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
                     }
                 }
             }
@@ -237,7 +331,7 @@ fun HistoryScreen(
                     Surface(
                         shape = MaterialTheme.shapes.extraLarge,
                         color = MaterialTheme.colorScheme.surfaceContainerLow,
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = itemWidthModifier
                     ) {
                         Column(
                             modifier = Modifier
@@ -270,7 +364,12 @@ fun HistoryScreen(
                     RunHistorySegmentedItem(
                         run = run,
                         index = index,
-                        count = history.size
+                        count = history.size,
+                        modifier = itemWidthModifier.animateItem(
+                            fadeInSpec = motion.defaultEffectsSpec(),
+                            fadeOutSpec = motion.fastEffectsSpec(),
+                            placementSpec = motion.defaultSpatialSpec()
+                        )
                     )
                 }
             }
@@ -327,7 +426,8 @@ private fun EmptyHistoryShapeBadge() {
 private fun RunHistorySegmentedItem(
     run: StreakRunResult,
     index: Int,
-    count: Int
+    count: Int,
+    modifier: Modifier = Modifier
 ) {
     var expanded by remember(run.id) { mutableStateOf(false) }
     val motion = MaterialTheme.motionScheme
@@ -364,10 +464,16 @@ private fun RunHistorySegmentedItem(
         },
         trailingContent = if (expandable) {
             {
+                val chevronRotationState = animateFloatAsState(
+                    targetValue = if (expanded) 180f else 0f,
+                    animationSpec = motion.fastSpatialSpec(),
+                    label = "history_chevron"
+                )
                 Icon(
-                    imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                    imageVector = Icons.Rounded.ExpandMore,
                     contentDescription = if (expanded) "Thu gọn chi tiết" else "Xem chi tiết",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.graphicsLayer { rotationZ = chevronRotationState.value }
                 )
             }
         } else null,
@@ -392,42 +498,61 @@ private fun RunHistorySegmentedItem(
                     ) {
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         run.friendResults.forEach { fr ->
-                            Row(
+                            val statusText = when {
+                                fr.skippedAlreadyLit -> "Đã có chuỗi"
+                                fr.success -> "Đã gửi"
+                                else -> fr.errorMessage ?: "Lỗi"
+                            }
+                            val isLongError = !fr.success && statusText.length > 16
+                            Column(
                                 modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
                             ) {
-                                Icon(
-                                    imageVector = if (fr.success) Icons.Rounded.CheckCircle else Icons.Rounded.Error,
-                                    contentDescription = null,
-                                    tint = if (fr.success) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Text(
-                                    text = if (fr.isGroup) fr.username else "@${fr.username}",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    modifier = Modifier.weight(1f),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = when {
-                                        fr.skippedAlreadyLit -> "Đã có chuỗi"
-                                        fr.success -> "Đã gửi"
-                                        else -> fr.errorMessage ?: "Lỗi"
-                                    },
-                                    style = MaterialTheme.typography.labelSmallEmphasized,
-                                    color = if (fr.success) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (fr.success) Icons.Rounded.CheckCircle else Icons.Rounded.Error,
+                                        contentDescription = null,
+                                        tint = if (fr.success) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = if (fr.isGroup) fr.username else "@${fr.username}",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        modifier = Modifier.weight(1f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    if (!isLongError) {
+                                        Text(
+                                            text = statusText,
+                                            style = MaterialTheme.typography.labelSmallEmphasized,
+                                            color = if (fr.success) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                                if (isLongError) {
+                                    Text(
+                                        text = statusText,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.error,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(start = 24.dp)
+                                    )
+                                }
                             }
                         }
                     }
                 }
             }
         },
-        modifier = Modifier.semantics {
+        modifier = modifier.semantics {
             if (expandable) {
                 stateDescription = if (expanded) "Đang mở rộng" else "Đang thu gọn"
             }

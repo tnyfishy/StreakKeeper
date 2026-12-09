@@ -7,7 +7,6 @@ import android.util.Log
 import com.tnyfishy.sk.data.StreakRepository
 import com.tnyfishy.sk.service.StreakScheduler
 import com.tnyfishy.sk.service.StreakService
-import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 
@@ -27,16 +26,13 @@ class BatteryLowReceiver : BroadcastReceiver() {
 
             val zone = ZoneId.systemDefault()
             val today = LocalDate.now(zone)
+            val todayIso = today.toString()
+            val skipLit = repo.getSkipIfStreakLitToday()
             val anyFriendPending = enabled.any { f ->
-                f.lastMessageSentMillis?.let {
-                    Instant.ofEpochMilli(it).atZone(zone).toLocalDate() == today
-                } != true
+                !f.isSentOn(today, zone) && !f.shouldSkipAsAlreadyLit(todayIso, skipLit)
             }
-            val lastRunNotToday = repo.getLastRunMillis()?.let {
-                Instant.ofEpochMilli(it).atZone(zone).toLocalDate() == today
-            } != true
 
-            if (!anyFriendPending && !lastRunNotToday) return
+            if (!anyFriendPending) return
 
             if (StreakScheduler.runNow(context)) {
                 repo.markBatteryAnticipationUsedToday()
